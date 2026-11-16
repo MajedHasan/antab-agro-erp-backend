@@ -48,6 +48,15 @@ const CRUD_RESOURCES: Record<string, string> = {
   salesreports: "Sales Reports",
   "sales&collections": "Sales & Collections",
 
+  /* ===== Marketing & Sales Admin (recently added modules) ===== */
+  marketingsalesadmin: "Marketing & Sales Admin",
+  campaigns: "Campaigns",
+  marketingsetup: "Marketing Setup",
+  crops: "Crops",
+  pesttypes: "Pest Types",
+  solutions: "Solutions",
+  dose: "Doses",
+
   chartofaccounts: "Chart of Accounts",
   collections: "Collections",
   vouchers: "Vouchers",
@@ -109,10 +118,6 @@ permissions.push(
     name: "supplier.reject",
     description: "Reject suppliers",
   },
-  // {
-  //   name: "dealerledger.edit",
-  //   description: "Edit dealer ledger",
-  // }
 );
 
 export default async function seedPermissions() {
@@ -130,7 +135,6 @@ export default async function seedPermissions() {
         await existing.save();
         updated++;
       }
-
       continue;
     }
 
@@ -139,6 +143,6 @@ export default async function seedPermissions() {
   }
 
   console.log(
-    `Permissions synchronized. Created: ${created}, Updated: ${updated}, Total: ${permissions.length}`
+    `Permissions synchronized. Created: ${created}, Updated: ${updated}, Total: ${permissions.length}`,
   );
 }

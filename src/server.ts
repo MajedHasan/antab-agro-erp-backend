@@ -16,8 +16,8 @@ async function bootstrap() {
     logger.info("Connected to MongoDB");
 
      // RBAC must be seeded in this order.
-    // await seedPermissions();
-    // await seedRoles();
+    await seedPermissions();
+    await seedRoles();
     // await chartOfAccountsSeed();
     // await seedGeography();
     // await seedUsers();
