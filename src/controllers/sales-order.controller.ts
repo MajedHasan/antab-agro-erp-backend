@@ -27,14 +27,11 @@ export const salesOrderController = {
         q,
       } = req.query as Record<string, string | undefined>;
 
-      // Explicitly (re)apply dimension filters — keeps behaviour
-      // independent of parseListQuery's internals.
       if (status) filter.status = status;
       if (paymentMethod) filter.paymentMethod = paymentMethod;
       if (customerId) filter.customerId = customerId;
       if (warehouseId) filter.warehouseId = warehouseId;
 
-      // 🆕 Translate fromDate/toDate → orderDate range
       if (fromDate || toDate) {
         filter.orderDate = {};
         if (fromDate) {
@@ -201,8 +198,7 @@ export const salesOrderController = {
   },
 
   /* ================================
-     SHIP (IMPORTANT)
-     → returns printPayload with QR IMAGE
+     SHIP
   ================================= */
   ship: async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -219,7 +215,7 @@ export const salesOrderController = {
 
       res.json({
         success: true,
-        data: result, // includes printPayload (QR IMAGE ✅)
+        data: result,
       });
     } catch (err) {
       next(err);
@@ -227,7 +223,7 @@ export const salesOrderController = {
   },
 
   /* ================================
-     GET PRINTABLE INVOICE (FRONTEND PRINT BUTTON)
+     GET PRINTABLE INVOICE
   ================================= */
   getPrintableInvoice: async (
     req: Request,
@@ -241,7 +237,7 @@ export const salesOrderController = {
 
       res.json({
         success: true,
-        data, // includes qrCodeImage ✅
+        data,
       });
     } catch (err) {
       next(err);
@@ -249,8 +245,7 @@ export const salesOrderController = {
   },
 
   /* ================================
-     DELIVER (UPLOAD SIGNED INVOICE)
-     → file already uploaded → send mediaId
+     DELIVER
   ================================= */
   deliver: async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -280,7 +275,7 @@ export const salesOrderController = {
 
       res.json({
         success: true,
-        data, // includes verification result ✅
+        data,
       });
     } catch (err) {
       next(err);
@@ -305,7 +300,6 @@ export const salesOrderController = {
 
   /* ================================
      UPLOAD DELIVERY CHALAN (DC)
-     → optional – no verification
   ================================= */
   uploadDc: async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -334,6 +328,83 @@ export const salesOrderController = {
       );
 
       res.json({
+        success: true,
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  /* ================================
+     🆕 ADD ATTACHMENT
+     body: { mediaId, category?, label?, notes? }
+  ================================= */
+  addAttachment: async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    try {
+      const user = (req as any).user;
+
+      if (!user) {
+        return res.status(401).json({
+          success: false,
+          message: "Unauthorized",
+        });
+      }
+
+      const { mediaId, category, label, notes } = req.body || {};
+
+      if (!mediaId) {
+        return res.status(400).json({
+          success: false,
+          message: "mediaId is required",
+        });
+      }
+
+      const data = await salesOrderService.addAttachment(
+        req.params.id,
+        mediaId,
+        user.userId,
+        { category, label, notes },
+      );
+
+      return res.json({
+        success: true,
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  /* ================================
+     🆕 REMOVE ATTACHMENT
+  ================================= */
+  removeAttachment: async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    try {
+      const user = (req as any).user;
+
+      if (!user) {
+        return res.status(401).json({
+          success: false,
+          message: "Unauthorized",
+        });
+      }
+
+      const data = await salesOrderService.removeAttachment(
+        req.params.id,
+        req.params.attachmentId,
+        user.userId,
+      );
+
+      return res.json({
         success: true,
         data,
       });

@@ -37,6 +37,46 @@ export interface IApprovalLog {
 }
 
 /* ===============================
+   🆕 Qty Change Audit Log
+   (tracks who changed qty → what at which stage)
+================================ */
+export interface ISalesOrderQtyChangeLog {
+  productId: Types.ObjectId;
+  warehouseId: Types.ObjectId;
+
+  previousQty: number;
+  newQty: number;
+  previousBonusQty: number;
+  newBonusQty: number;
+
+  deltaTotal: number; // (newQty+newBonusQty) - (previousQty+previousBonusQty)
+
+  role: "A.M" | "R.M" | "N.S.M" | "FULFILLMENT" | "OTHER";
+  stage: string; // status at time of change, e.g. "PENDING_RM"
+  userId: Types.ObjectId;
+
+  remarks?: string;
+  actionDate: Date;
+}
+
+/* ===============================
+   🆕 Order Attachments
+================================ */
+export type OrderAttachmentCategory =
+  | "SIGNED_INVOICE"
+  | "DELIVERY_CHALAN"
+  | "OTHER";
+
+export interface ISalesOrderAttachment {
+  mediaId: Types.ObjectId;
+  category: OrderAttachmentCategory;
+  label?: string;
+  notes?: string;
+  uploadedBy: Types.ObjectId;
+  uploadedAt: Date;
+}
+
+/* ===============================
    Main Sales Order Interface
 ================================ */
 export interface ISalesOrder extends Document {
@@ -90,10 +130,17 @@ export interface ISalesOrder extends Document {
 
   /* ======================
      Delivery Chalan (DC)
+     (kept for backward compatibility)
   ======================= */
-  dcMediaId?: Types.ObjectId;        // 🆕 reference to the uploaded DC file
-  dcUploadedBy?: Types.ObjectId;     // 🆕 who uploaded the DC
-  dcUploadedAt?: Date;               // 🆕 when the DC was uploaded
+  dcMediaId?: Types.ObjectId;
+  dcUploadedBy?: Types.ObjectId;
+  dcUploadedAt?: Date;
+
+  /* ======================
+     🆕 Audit + Attachments
+  ======================= */
+  qtyChangeLogs: ISalesOrderQtyChangeLog[];
+  attachments: ISalesOrderAttachment[];
 
   notes?: string;
   isActive: boolean;
@@ -160,6 +207,67 @@ const ApprovalLogSchema = new Schema<IApprovalLog>(
     actionDate: { type: Date },
   },
   { _id: false },
+);
+
+/* 🆕 Qty change log schema — keep _id so each entry is addressable */
+const QtyChangeLogSchema = new Schema<ISalesOrderQtyChangeLog>(
+  {
+    productId: {
+      type: Schema.Types.ObjectId,
+      ref: "Product",
+      required: true,
+    },
+    warehouseId: {
+      type: Schema.Types.ObjectId,
+      ref: "WarehouseOrFactory",
+      required: true,
+    },
+    previousQty: { type: Number, required: true, default: 0 },
+    newQty: { type: Number, required: true, default: 0 },
+    previousBonusQty: { type: Number, default: 0 },
+    newBonusQty: { type: Number, default: 0 },
+    deltaTotal: { type: Number, required: true, default: 0 },
+    role: {
+      type: String,
+      enum: ["A.M", "R.M", "N.S.M", "FULFILLMENT", "OTHER"],
+      required: true,
+    },
+    stage: { type: String, required: true },
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    remarks: { type: String },
+    actionDate: { type: Date, default: Date.now },
+  },
+  { _id: true },
+);
+
+/* 🆕 Attachment schema — keep _id so we can pull() individual entries */
+const AttachmentSchema = new Schema<ISalesOrderAttachment>(
+  {
+    mediaId: {
+      type: Schema.Types.ObjectId,
+      ref: "Media",
+      required: true,
+    },
+    category: {
+      type: String,
+      enum: ["SIGNED_INVOICE", "DELIVERY_CHALAN", "OTHER"],
+      default: "OTHER",
+      required: true,
+    },
+    label: { type: String },
+    notes: { type: String },
+    uploadedBy: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    uploadedAt: { type: Date, default: Date.now },
+  },
+  { _id: true },
 );
 
 const SalesOrderSchema = new Schema<ISalesOrder>(
@@ -260,7 +368,7 @@ const SalesOrderSchema = new Schema<ISalesOrder>(
 
     isInvoiced: { type: Boolean, default: false },
 
-    // 🆕 Delivery Chalan fields
+    // Existing DC fields — untouched
     dcMediaId: {
       type: Schema.Types.ObjectId,
       ref: "Media",
@@ -271,6 +379,17 @@ const SalesOrderSchema = new Schema<ISalesOrder>(
     },
     dcUploadedAt: {
       type: Date,
+    },
+
+    // 🆕 new fields
+    qtyChangeLogs: {
+      type: [QtyChangeLogSchema],
+      default: [],
+    },
+
+    attachments: {
+      type: [AttachmentSchema],
+      default: [],
     },
 
     notes: { type: String },

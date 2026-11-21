@@ -40,10 +40,11 @@ export type DealerLedgerResult = {
   summary: {
     openingBalance: number;
     totalSales: number;
-    totalPayments: number;         // CASH only
-    totalCommission: number;
-    totalCommissionEffect: number; // signed
-    totalCredited: number;         // payments + commission effect
+    totalPayments: number;          // CASH only
+    totalCommission: number;        // unsigned, for display (ADD + DEDUCT)
+    totalAddCommission: number;     // 🆕 only ADD — reduces dealer due
+    totalDeductCommission: number;  // 🆕 only DEDUCT — informational, doesn't affect dealer AR
+    totalCredited: number;          // cash + ADD commission
     totalReturns: number;
     closingBalance: number;
     storedDue: number;
@@ -81,12 +82,6 @@ const endOfDay = (d: string | Date) => {
   return x;
 };
 
-/**
- * Handles your real commission shape:
- *   commission: { mode: "PERCENT" | "FLAT", value: 10, amount: 3800 }
- *   deductCommission: false → ADD (reduces due more)
- *   deductCommission: true  → DEDUCT (subtracts from cash)
- */
 function extractCommission(
   mr: any,
   taka: number,
@@ -270,8 +265,19 @@ async function fetchPaymentEntries(
         const taka = round2(Number(mr.taka) || 0);
         const comm = extractCommission(mr, taka, inv, col);
 
-        const effect = comm.direction === "ADD" ? comm.amount : -comm.amount;
-        const credit = round2(taka + effect);
+        /* =============================================================
+           🔑 KEY FIX
+           Only ADD commission reduces the dealer's AR.
+           DEDUCT commission is deducted from the cash to pay the
+           salesperson / third party — the dealer's AR is still fully
+           settled by the full `taka` amount.
+           
+             ADD    → credit = taka + commission
+             DEDUCT → credit = taka (commission has no AR effect)
+        ============================================================= */
+        const dealerArEffect =
+          comm.direction === "ADD" ? comm.amount : 0;
+        const credit = round2(taka + dealerArEffect);
 
         out.push({
           id: `${col._id}_${mr.mrNo || Math.random().toString(36).slice(2, 8)}`,
@@ -291,7 +297,9 @@ async function fetchPaymentEntries(
             commissionRate: comm.rate,
             commissionSource: comm.source,
             commissionCredited: comm.direction === "ADD" ? comm.amount : 0,
-            commissionEffect: effect,
+            /** How much of the AR was reduced by commission (ADD only). */
+            commissionEffect: dealerArEffect,
+            /** Full cash + ADD commission = total AR reduction. */
             totalCredit: credit,
             deductCommissionFlag: mr?.deductCommission,
             commissionRaw: mr?.commission,
@@ -404,30 +412,38 @@ export const dealerLedgerService = {
     }
     const closingBalance = running;
 
-    // Summary
+    /* =========================== Summary =========================== */
     const totalSales = round2(sales.reduce((s, e) => s + e.debit, 0));
     const totalReturns = round2(returns.reduce((s, e) => s + e.credit, 0));
 
-    // ⭐ Cash only (no commission)
+    // Cash only (gross before any commission adjustment)
     const totalPayments = round2(
       payments.reduce((s, e) => s + (e.grossCredit || 0), 0),
     );
 
-    // ⭐ Total commission (unsigned)
+    // Total commission (unsigned, for display)
     const totalCommission = round2(
       payments.reduce((s, e) => s + (e.commission || 0), 0),
     );
 
-    // ⭐ Signed effect on due
-    const totalCommissionEffect = round2(
+    // Only ADD commission reduces dealer AR
+    const totalAddCommission = round2(
       payments.reduce((s, e) => {
         const dir = e.commissionDirection || "ADD";
-        return s + (dir === "ADD" ? e.commission || 0 : -(e.commission || 0));
+        return s + (dir === "ADD" ? e.commission || 0 : 0);
       }, 0),
     );
 
-    // ⭐ Total credited = cash + commission effect (what actually reduces due)
-    const totalCredited = round2(totalPayments + totalCommissionEffect);
+    // DEDUCT commission — informational only (paid to salesperson)
+    const totalDeductCommission = round2(
+      payments.reduce((s, e) => {
+        const dir = e.commissionDirection || "ADD";
+        return s + (dir === "DEDUCT" ? e.commission || 0 : 0);
+      }, 0),
+    );
+
+    // What actually reduces the dealer's AR
+    const totalCredited = round2(totalPayments + totalAddCommission);
 
     const storedDue = round2(Number(dealer.currentDue) || 0);
 
@@ -464,7 +480,8 @@ export const dealerLedgerService = {
         totalSales,
         totalPayments,
         totalCommission,
-        totalCommissionEffect,
+        totalAddCommission,
+        totalDeductCommission,
         totalCredited,
         totalReturns,
         closingBalance,

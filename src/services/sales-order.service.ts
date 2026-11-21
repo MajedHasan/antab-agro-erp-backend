@@ -52,6 +52,13 @@ const defaultPopulate = [
   { path: "invoiceId" },
   { path: "items.productId", select: "name price image" },
   { path: "items.promotionId" },
+  // 🆕 attachments & qty-change-log populates (additive only)
+  {
+    path: "attachments.mediaId",
+    select: "originalName fileName url mimeType size uploadedBy createdAt",
+  },
+  { path: "qtyChangeLogs.productId", select: "name sku" },
+  { path: "qtyChangeLogs.userId", select: "name email" },
 ];
 
 const base = createCrudService(SalesOrder, {
@@ -127,6 +134,12 @@ function stripProtectedFields(payload: any) {
   delete p.createdAt;
   delete p.updatedAt;
   delete p.__v;
+  // 🆕 server-managed — client cannot set these directly
+  delete p.qtyChangeLogs;
+  delete p.attachments;
+  delete p.dcMediaId;
+  delete p.dcUploadedBy;
+  delete p.dcUploadedAt;
   return p;
 }
 
@@ -145,6 +158,73 @@ function ensureEditableOrderStatus(status: OrderStatus) {
   if (["IN_SHIPPING", "DELIVERED", "CANCELLED"].includes(status)) {
     throw new Error("Order can no longer be edited");
   }
+}
+
+/* ============================================================
+   🆕 Qty change audit helpers
+============================================================ */
+function roleFromStatus(
+  status: string,
+): "A.M" | "R.M" | "N.S.M" | "FULFILLMENT" | "OTHER" {
+  switch (status) {
+    case "PENDING_AM":
+      return "A.M";
+    case "PENDING_RM":
+      return "R.M";
+    case "PENDING_NSM":
+      return "N.S.M";
+    case "PENDING_FULFILLMENT":
+      return "FULFILLMENT";
+    default:
+      return "OTHER";
+  }
+}
+
+function buildQtyChangeLogs(
+  oldOrder: any,
+  newItems: any[],
+  allKeys: Set<string>,
+  actingUserId: Types.ObjectId,
+  remarks?: string,
+): any[] {
+  const logs: any[] = [];
+  const role = roleFromStatus(String(oldOrder.status));
+  const changeTime = new Date();
+
+  for (const key of allKeys) {
+    const [prodId, whId] = key.split("|");
+
+    const oldItem = (oldOrder.items || []).find(
+      (it: any) => mkKey(it.productId, it.warehouseId) === key,
+    );
+    const newItem = (newItems || []).find(
+      (it: any) => mkKey(it.productId, it.warehouseId) === key,
+    );
+
+    const prevQty = oldItem?.qty ?? 0;
+    const prevBonus = oldItem?.bonusQty ?? 0;
+    const nextQty = newItem?.qty ?? 0;
+    const nextBonus = newItem?.bonusQty ?? 0;
+
+    if (prevQty === nextQty && prevBonus === nextBonus) continue;
+
+    logs.push({
+      productId: new Types.ObjectId(prodId),
+      warehouseId: new Types.ObjectId(whId),
+      previousQty: prevQty,
+      newQty: nextQty,
+      previousBonusQty: prevBonus,
+      newBonusQty: nextBonus,
+      deltaTotal: nextQty + nextBonus - (prevQty + prevBonus),
+      role,
+      stage: String(oldOrder.status),
+      userId: actingUserId,
+      remarks,
+      actionDate: changeTime,
+    });
+  }
+
+  return logs;
 }
 
 // --- PDF / Canvas helpers (unchanged) ---
@@ -416,7 +496,6 @@ async function generateQrImage(qrPayload: string): Promise<string> {
   });
 }
 
-// 🆕 Enriched QR payload with dealer info & product list
 async function buildQrPayload(
   invoice: any,
   order: any,
@@ -558,7 +637,7 @@ function isInvoiceCompletedStatus(status: string) {
   return ["DELIVERED", "CANCELLED"].includes(status);
 }
 
-// 🆕 Accounting helpers
+// --- Accounting helpers (unchanged) ---
 async function getProductLocationAccount(
   productId: string,
   locationId: string,
@@ -870,7 +949,41 @@ export const salesOrderService = {
       }
 
       cleanPayload.updatedBy = payload.updatedBy || oldOrder.updatedBy;
-      const updatedOrder = await base.update(id, cleanPayload, { session });
+
+      /* =========================================================
+         🆕 AUDIT — capture per-product qty changes
+         Every PUT/PATCH that touches items will now record a log
+         row with: productId, warehouseId, fromQty → toQty,
+         bonus diff, role (from current stage), userId, timestamp,
+         and optional remarks.
+      ========================================================= */
+      const actingUserId = new Types.ObjectId(
+        String(
+          cleanPayload.updatedBy ||
+            oldOrder.updatedBy ||
+            oldOrder.createdBy,
+        ),
+      );
+
+      const qtyLogs = buildQtyChangeLogs(
+        oldOrder,
+        newItems,
+        allKeys,
+        actingUserId,
+        payload?.remarks,
+      );
+
+      /* Use $set for all normal fields (identical semantics to the
+         previous implicit-set behaviour) and $push for new log rows.
+         This keeps the existing update contract 100% intact. */
+      const finalUpdate: any = { $set: { ...cleanPayload } };
+      if (qtyLogs.length) {
+        finalUpdate.$push = {
+          qtyChangeLogs: { $each: qtyLogs },
+        };
+      }
+
+      const updatedOrder = await base.update(id, finalUpdate, { session });
       return updatedOrder;
     });
   },
@@ -1108,21 +1221,9 @@ export const salesOrderService = {
         mediaDoc.mimeType,
       );
 
-      const dealerSignaturePath = await getMediaFilePath(
-        dealerSignatureId.toString(),
-        session,
-      );
-      const dealerMedia =
-        await Media.findById(dealerSignatureId).session(session);
-      if (!dealerMedia) {
-        throw new Error("Dealer signature media not found");
-      }
-      let dealerSignatureBuffer = await fs.readFile(dealerSignaturePath);
-      dealerSignatureBuffer = await normalizeToImageBuffer(
-        dealerSignatureBuffer,
-        dealerMedia?.mimeType,
-      );
-
+      /* ============================================================
+        Step 1 — QR verification (ALWAYS mandatory — core integrity)
+      ============================================================ */
       const extractedQr = await extractQrPayloadFromBuffer(uploadedBuffer);
       let extractedQrJson: {
         invoiceId: string;
@@ -1143,33 +1244,100 @@ export const salesOrderService = {
         throw new Error("QR mismatch: invoice/order does not match");
       }
 
-      const signatureCropBuffer = await normalizeSignatureBuffer(
-        await extractSignatureCropBuffer(uploadedBuffer),
-      );
+      /* ============================================================
+        Step 2 — Signature verification
+        - If template file exists on disk → verify (mismatch = fail)
+        - If Media doc missing / file missing (ENOENT) → skip gracefully
+          with a warning; delivery still completes.
+      ============================================================ */
+      let dealerSignatureBuffer: Buffer | null = null;
+      let signatureTemplateMissing = false;
 
-      const normalizedDealerSignatureBuffer = await normalizeSignatureBuffer(
-        dealerSignatureBuffer,
-      );
+      try {
+        const dealerSignaturePath = await getMediaFilePath(
+          dealerSignatureId.toString(),
+          session,
+        );
+        const dealerMedia = await Media.findById(dealerSignatureId).session(
+          session,
+        );
 
-      const similarity = await compareImageSimilarity(
-        signatureCropBuffer,
-        normalizedDealerSignatureBuffer,
-      );
-
-      console.log("Signature similarity:", similarity);
-
-      if (similarity < SIGNATURE_SIMILARITY_THRESHOLD) {
-        throw new Error("Dealer signature mismatch");
+        if (!dealerMedia) {
+          signatureTemplateMissing = true;
+          console.warn(
+            `[deliver] Dealer ${dealer._id} has a dangling signature Media ref (${dealerSignatureId}). Skipping signature check.`,
+          );
+        } else {
+          try {
+            // Explicit existence check so ENOENT is caught cleanly.
+            await fs.access(dealerSignaturePath);
+            dealerSignatureBuffer = await fs.readFile(dealerSignaturePath);
+            dealerSignatureBuffer = await normalizeToImageBuffer(
+              dealerSignatureBuffer,
+              dealerMedia.mimeType,
+            );
+          } catch (err: any) {
+            if (err?.code === "ENOENT") {
+              signatureTemplateMissing = true;
+              console.warn(
+                `[deliver] Dealer signature FILE missing on disk for dealer ${dealer._id}. ` +
+                  `Path: ${dealerSignaturePath}. Skipping signature check. ` +
+                  `Re-upload the dealer signature to restore verification.`,
+              );
+            } else {
+              throw err;
+            }
+          }
+        }
+      } catch (err: any) {
+        if (err?.code === "ENOENT") {
+          signatureTemplateMissing = true;
+          console.warn(
+            `[deliver] Could not resolve dealer signature for dealer ${dealer._id}. Skipping signature check.`,
+          );
+        } else {
+          throw err;
+        }
       }
 
-      // =========================================
-      // 1. Physical stock deduction + Stock Transactions + Voucher
-      // =========================================
+      let signatureSimilarity: number | null = null;
+      let signatureVerified = false;
+
+      if (dealerSignatureBuffer && !signatureTemplateMissing) {
+        const signatureCropBuffer = await normalizeSignatureBuffer(
+          await extractSignatureCropBuffer(uploadedBuffer),
+        );
+
+        const normalizedDealerSignatureBuffer = await normalizeSignatureBuffer(
+          dealerSignatureBuffer,
+        );
+
+        signatureSimilarity = await compareImageSimilarity(
+          signatureCropBuffer,
+          normalizedDealerSignatureBuffer,
+        );
+
+        console.log("Signature similarity:", signatureSimilarity);
+
+        if (signatureSimilarity < SIGNATURE_SIMILARITY_THRESHOLD) {
+          throw new Error("Dealer signature mismatch");
+        }
+        signatureVerified = true;
+      }
+
+      /* ============================================================
+        3. Physical stock deduction + Stock Transactions + Voucher
+      ============================================================ */
       const voucherLines: any[] = [];
-      const revenueAccount = await getSalesRevenueAccount(dealer.name, dealer.phoneNumber, session);
-      const debitAccount = order.paymentMethod === "CREDIT"
-        ? await getDealerARAccount(dealer.name, dealer.phoneNumber, session)
-        : await getCashAccount(session);
+      const revenueAccount = await getSalesRevenueAccount(
+        dealer.name,
+        dealer.phoneNumber,
+        session,
+      );
+      const debitAccount =
+        order.paymentMethod === "CREDIT"
+          ? await getDealerARAccount(dealer.name, dealer.phoneNumber, session)
+          : await getCashAccount(session);
 
       for (const item of order.items) {
         const totalQty = itemTotalQty(item); // physical qty leaving inventory
@@ -1209,20 +1377,29 @@ export const salesOrderService = {
         );
         const unitCost = totalCost / totalQty;
 
-        await stockTransactionService.create({
-          itemType: "Product",
-          itemId: prodId,
-          locationId: warehouseId,
-          transactionType: "sale",
-          quantity: -totalQty,
-          unitCost,
-          totalCost,
-          transactionDate: now(),
-          createdBy: deliveryUserId,
-          remainingQuantity: 0,
-        }, session);
+        // ✅ FIXED: pass { session } as an object so the write
+        //           participates in this transaction.
+        await stockTransactionService.create(
+          {
+            itemType: "Product",
+            itemId: prodId,
+            locationId: warehouseId,
+            transactionType: "sale",
+            quantity: -totalQty,
+            unitCost,
+            totalCost,
+            transactionDate: now(),
+            createdBy: deliveryUserId,
+            remainingQuantity: 0,
+          },
+          { session },
+        );
 
-        const inventoryAccount = await getProductLocationAccount(prodId, warehouseId, session);
+        const inventoryAccount = await getProductLocationAccount(
+          prodId,
+          warehouseId,
+          session,
+        );
         const cogsAccount = await getCOGSAccount(product.name, session);
 
         voucherLines.push({
@@ -1263,9 +1440,9 @@ export const salesOrderService = {
         createdBy: deliveryUserId,
       });
 
-      // =========================================
-      // 2. Finalise invoice & order
-      // =========================================
+      /* ============================================================
+        4. Finalise invoice & order
+      ============================================================ */
       invoice.signedInvoice = new Types.ObjectId(uploadedDocumentFileId);
       invoice.isVerified = true;
       invoice.updatedBy = new Types.ObjectId(deliveryUserId);
@@ -1275,12 +1452,28 @@ export const salesOrderService = {
       order.deliveryManId = new Types.ObjectId(deliveryUserId);
       order.deliveryDate = new Date();
 
+      // Link the signed invoice into the order's attachments list.
+      if (!order.attachments) order.attachments = [];
+      order.attachments.push({
+        mediaId: new Types.ObjectId(uploadedDocumentFileId),
+        category: "SIGNED_INVOICE",
+        label: `Signed Invoice — ${invoice.invoiceNo}`,
+        uploadedBy: new Types.ObjectId(deliveryUserId),
+        uploadedAt: new Date(),
+      } as any);
+
+      const verificationRemarks = signatureVerified
+        ? `Delivered after QR verification and signature similarity ${(
+            (signatureSimilarity ?? 0) * 100
+          ).toFixed(1)}%`
+        : `Delivered after QR verification (dealer signature template unavailable — signature check skipped)`;
+
       order.approvalLogs.push({
         role: "DELIVERY",
         userId: new Types.ObjectId(deliveryUserId),
         status: "APPROVED",
         actionDate: new Date(),
-        remarks: `Delivered after QR verification and signature similarity ${(similarity * 100).toFixed(1)}%`,
+        remarks: verificationRemarks,
       });
 
       await order.save({ session });
@@ -1290,8 +1483,10 @@ export const salesOrderService = {
         invoice,
         verification: {
           qrMatched: true,
-          signatureSimilarity: similarity,
+          signatureVerified,
+          signatureSimilarity,
           signatureThreshold: SIGNATURE_SIMILARITY_THRESHOLD,
+          signatureTemplateMissing,
           uploadedDocumentFileId,
         },
       };
@@ -1336,13 +1531,12 @@ export const salesOrderService = {
     });
   },
 
-  // 🆕 Upload Delivery Chalan (DC) – optional
+  // Upload Delivery Chalan (DC) — optional
   async uploadDc(orderId: string, dcMediaId: string, userId: string) {
     return base.withTransaction(async (session) => {
       const order = await SalesOrder.findById(orderId).session(session);
       if (!order) throw new Error("Order not found");
 
-      // Allow DC upload when order is at least shipped (IN_SHIPPING or DELIVERED)
       if (!["IN_SHIPPING", "DELIVERED"].includes(order.status)) {
         throw new Error("DC can only be uploaded after the order has been shipped");
       }
@@ -1355,9 +1549,74 @@ export const salesOrderService = {
       order.dcUploadedBy = new Types.ObjectId(userId);
       order.dcUploadedAt = new Date();
 
+      /* 🆕 also track in the attachments list (supports multiple DCs) */
+      if (!order.attachments) order.attachments = [];
+      order.attachments.push({
+        mediaId: new Types.ObjectId(dcMediaId),
+        category: "DELIVERY_CHALAN",
+        label: "Delivery Chalan",
+        uploadedBy: new Types.ObjectId(userId),
+        uploadedAt: new Date(),
+      } as any);
+
       await order.save({ session });
       return order;
     });
+  },
+
+  /* ============================================================
+     🆕 ATTACHMENTS — generic add / remove
+     Used for optional / multiple arbitrary files tied to the order.
+  ============================================================ */
+  async addAttachment(
+    orderId: string,
+    mediaId: string,
+    userId: string,
+    payload: {
+      category?: "SIGNED_INVOICE" | "DELIVERY_CHALAN" | "OTHER";
+      label?: string;
+      notes?: string;
+    } = {},
+  ) {
+    const order = await SalesOrder.findById(orderId);
+    if (!order) throw new Error("Order not found");
+
+    const Media = SalesOrder.db.model("Media");
+    const media = await Media.findById(mediaId).lean();
+    if (!media) throw new Error("Media file not found");
+
+    if (!order.attachments) order.attachments = [];
+    order.attachments.push({
+      mediaId: new Types.ObjectId(mediaId),
+      category: payload.category || "OTHER",
+      label: payload.label,
+      notes: payload.notes,
+      uploadedBy: new Types.ObjectId(userId),
+      uploadedAt: new Date(),
+    } as any);
+
+    await order.save();
+    return base.getById(orderId);
+  },
+
+  async removeAttachment(
+    orderId: string,
+    attachmentId: string,
+    _userId: string,
+  ) {
+    const order = await SalesOrder.findById(orderId);
+    if (!order) throw new Error("Order not found");
+
+    const att: any = order.attachments?.id(attachmentId);
+    if (!att) throw new Error("Attachment not found on this order");
+
+    if (att.category === "SIGNED_INVOICE") {
+      throw new Error("Signed invoice attachment cannot be removed");
+    }
+
+    order.attachments.pull(attachmentId);
+    await order.save();
+    return base.getById(orderId);
   },
 
   findOne: base.findOne,
