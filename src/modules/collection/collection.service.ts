@@ -1,10 +1,11 @@
-// src/services/collection.service.ts
+// src/modules/collection/collection.service.ts
 import mongoose from "mongoose";
 import Collection from "./collection.model";
 import mediaModel from "../../models/media.model";
 import { VoucherAccount } from "../../models/voucher-account.model";
 import DealerModel from "../../models/dealer.model";
 import SalesInvoice from "../../models/sales-invoice.model";
+import SalesReturn from "../../models/sales-return.model";
 import { Voucher } from "../../models/voucher.model";
 import { VoucherLine } from "../../models/voucher-line.model";
 import { createCrudService } from "../../services/crud.service";
@@ -53,11 +54,11 @@ const base = createCrudService(Collection, {
     "dealers.invoices.invoiceId",
     "dealers.invoices.moneyReceipts.mrNo",
     "dealers.invoices.invoiceNo",
-    "workflowLogs.by", // ← NEW
+    "workflowLogs.by",
   ],
 });
 
-// ── Utility functions (unchanged) ──────────────────────
+/* ── Utilities ─────────────────────────────────────── */
 function cleanText(value: any) {
   return String(value ?? "").trim();
 }
@@ -136,7 +137,7 @@ function parsePayload(rawPayload: CollectionInput) {
   return parsed;
 }
 
-// ── Types ─────────────────────────────────────────────
+/* ── Types ─────────────────────────────────────────── */
 type NormalizedCommission = {
   mode: "FIXED" | "PERCENT";
   value: number;
@@ -186,7 +187,7 @@ type DealerApprovalPlan = {
   availableAfter: number;
 };
 
-// ── Commission helpers ─────────────────────────────────
+/* ── Commission helpers ────────────────────────────── */
 function normalizeCommission(
   rawCommission: any,
   taka: number,
@@ -221,7 +222,50 @@ function extractCommissionAmount(commission: any) {
   return roundMoney(commission?.amount ?? 0);
 }
 
-// ── Summary computation ───────────────────────────────
+/* ============================================================
+   🆕 Compute COMPLETED returns per invoice — single source
+   of truth for effective-balance checks.
+============================================================ */
+async function getReturnedAmountsByInvoice(
+  invoiceIds: string[],
+  session?: any,
+): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  if (!invoiceIds.length) return map;
+
+  const ids = Array.from(new Set(invoiceIds))
+    .filter((id) => isValidObjectId(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  if (!ids.length) return map;
+
+  const agg = await SalesReturn.aggregate([
+    { $match: { status: "COMPLETED" } },
+    { $unwind: "$invoiceReturns" },
+    { $match: { "invoiceReturns.invoiceId": { $in: ids } } },
+    {
+      $unwind: {
+        path: "$invoiceReturns.items",
+        preserveNullAndEmptyArrays: true,
+      },
+    },
+    {
+      $group: {
+        _id: "$invoiceReturns.invoiceId",
+        returnedAmount: {
+          $sum: { $ifNull: ["$invoiceReturns.items.finalReturnAmount", 0] },
+        },
+      },
+    },
+  ]).session(session ?? null);
+
+  for (const row of agg) {
+    map.set(String(row._id), roundMoney(row.returnedAmount || 0));
+  }
+  return map;
+}
+
+/* ── Summary computation ──────────────────────────── */
 function computeSummary(doc: any) {
   const dealers = Array.isArray(doc?.dealers) ? doc.dealers : [];
   const onlineCopy = doc?.onlineCopy ?? {};
@@ -273,7 +317,7 @@ function computeSummary(doc: any) {
   };
 }
 
-// ── Validation helpers (unchanged) ────────────────────
+/* ── Validation helpers ───────────────────────────── */
 async function validateMediaIds(mediaIds: string[]) {
   const ids = Array.from(
     new Set((mediaIds ?? []).map((id) => cleanText(id)).filter(Boolean)),
@@ -430,7 +474,7 @@ function buildAccountingDraft(normalized: any) {
   };
 }
 
-// ── Core validation & normalization ─────────────────
+/* ── Core validation & normalization ──────────────── */
 function normalizeAndValidatePayload(rawPayload: CollectionInput) {
   const raw = parsePayload(rawPayload);
   const dealersInput = Array.isArray(raw?.dealers) ? raw.dealers : [];
@@ -627,7 +671,7 @@ async function persistCollection(normalized: any, excludeId?: string) {
   await validateBankAccount(normalized.onlineCopy?.bankAccountId);
 }
 
-// ── Build approval plans (EXPLICIT dealer due reduction logic) ──
+/* ── Build approval plans (unchanged) ─────────────── */
 function buildApprovalPlans(collectionDoc: any) {
   const invoicePlanMap = new Map<string, InvoiceApprovalPlan>();
   const dealerPlanMap = new Map<string, DealerApprovalPlan>();
@@ -667,9 +711,6 @@ function buildApprovalPlans(collectionDoc: any) {
         const comm = roundMoney(extractCommissionAmount(mr?.commission));
         const deduct = Boolean(mr?.deductCommission ?? false);
 
-        // ── DEALER DUE REDUCTION LOGIC ──
-        // deductCommission = true  → dealer pays only cash, commission taken from it → reduction = taka
-        // deductCommission = false → dealer pays cash PLUS commission → reduction = taka + commission
         const reduction = deduct ? taka : roundMoney(taka + comm);
 
         const invPlan = invoicePlanMap.get(invoiceId)!;
@@ -709,7 +750,7 @@ function buildApprovalPlans(collectionDoc: any) {
   return { invoicePlans, dealerPlans };
 }
 
-// ── Accounts resolution ────────────────────────────
+/* ── Accounts resolution ──────────────────────────── */
 async function resolveDealerAccountId(dealerId: string, session?: any) {
   let dealer = await DealerModel.findById(dealerId).session(session);
   if (!dealer) throw new Error("Dealer not found");
@@ -747,7 +788,7 @@ async function resolveExpenseAccounts(session?: any) {
   return { salesCommissionAccount, bankDepositChargeAccount };
 }
 
-// ── Approval & accounting (all console logs removed) ──
+/* ── Approval & accounting ────────────────────────── */
 async function postCollectionApproval(
   collectionDoc: any,
   actorId: string,
@@ -765,7 +806,16 @@ async function postCollectionApproval(
   if (!invoicePlans.length)
     throw new Error("No money receipt allocation found for approval");
 
-  // Compute totals directly from the document (ensures correct bank deposit)
+  /* 🆕 Fetch returns for every invoice in this collection
+     so we can validate against the effective (post-return) balance. */
+  const allInvoiceIds = dealerPlans.flatMap((dp) =>
+    dp.invoicePlans.map((ip) => ip.invoiceId),
+  );
+  const returnedMap = await getReturnedAmountsByInvoice(
+    allInvoiceIds,
+    session,
+  );
+
   let totalMRTaka = 0;
   let totalDeductCommission = 0;
   const dealers = Array.isArray(collectionDoc?.dealers)
@@ -802,7 +852,6 @@ async function postCollectionApproval(
   const dealerDocs = new Map<string, any>();
   const invoiceDocs = new Map<string, any>();
 
-  // Validate dealers & invoices
   for (const dealerPlan of dealerPlans) {
     const dealer = await resolveDealerAccountId(dealerPlan.dealerId, session);
     const dealerCurrentDue = roundMoney(dealer.currentDue ?? 0);
@@ -837,11 +886,20 @@ async function postCollectionApproval(
         throw new Error(`Invoice ${invPlan.invoiceNo} is not active`);
 
       const balanceAmount = roundMoney(invoice.balanceAmount ?? 0);
-      if (invPlan.amount > balanceAmount + 0.005) {
+      const returnedAmount = returnedMap.get(invPlan.invoiceId) || 0;
+      const effectiveBalance = roundMoney(
+        Math.max(0, balanceAmount - returnedAmount),
+      );
+
+      /* 🆕 Validate against effective (post-return) balance */
+      if (invPlan.amount > effectiveBalance + 0.005) {
         throw new Error(
-          `Reduction for invoice ${invPlan.invoiceNo} exceeds remaining balance`,
+          `Reduction for invoice ${invPlan.invoiceNo} exceeds collectible balance ` +
+            `(available ৳${effectiveBalance.toFixed(2)} = ৳${balanceAmount.toFixed(2)} − ৳${returnedAmount.toFixed(2)} returned; ` +
+            `requested ৳${invPlan.amount.toFixed(2)})`,
         );
       }
+
       invoiceDocs.set(invPlan.invoiceId, invoice);
     }
     dealerDocs.set(dealerPlan.dealerId, dealer);
@@ -852,7 +910,6 @@ async function postCollectionApproval(
 
   const lines: any[] = [];
 
-  // 1. Debit bank with net deposit (taka - deductCommission - bank charge)
   if (bankDepositAmount > 0) {
     lines.push({
       accountId: bankAccountId,
@@ -862,7 +919,6 @@ async function postCollectionApproval(
     });
   }
 
-  // 2. Credit each invoice's dealer receivable (total reduction)
   for (const dealerPlan of dealerPlans) {
     const dealer = dealerDocs.get(dealerPlan.dealerId);
     const dealerAccountId = String(dealer.accountId?._id ?? dealer.accountId);
@@ -878,7 +934,6 @@ async function postCollectionApproval(
     }
   }
 
-  // 3. Per-invoice commission expense (debit) – all commissions
   for (const dealerPlan of dealerPlans) {
     for (const invPlan of dealerPlan.invoicePlans) {
       if (invPlan.commission <= 0) continue;
@@ -891,7 +946,6 @@ async function postCollectionApproval(
     }
   }
 
-  // 4. Bank deposit charge expense
   if (bankDepositCharge > 0) {
     lines.push({
       accountId: String(bankDepositChargeAccount._id),
@@ -907,7 +961,6 @@ async function postCollectionApproval(
   if (!sameMoney(debitTotal, creditTotal))
     throw new Error("Voucher is not balanced");
 
-  // Create voucher
   const now = new Date();
   const voucherNo = `V-${collectionDoc.voucherNo}`;
   const voucherDocs = await Voucher.create(
@@ -946,7 +999,6 @@ async function postCollectionApproval(
     { session },
   );
 
-  // ── UPDATE DEALER DUE (uses dealerPlan.amount, already correct) ──
   for (const dealerPlan of dealerPlans) {
     const dealer = dealerDocs.get(dealerPlan.dealerId);
     const newDue = roundMoney((dealer.currentDue ?? 0) - dealerPlan.amount);
@@ -958,7 +1010,6 @@ async function postCollectionApproval(
     await dealer.save({ session });
   }
 
-  // Update invoice payment records
   for (const invPlan of invoicePlans) {
     const invoice = invoiceDocs.get(invPlan.invoiceId);
     if (!invoice) continue;
@@ -1008,7 +1059,7 @@ async function postCollectionApproval(
   };
 }
 
-// ── Public service interface ──────────────────────────
+/* ── Public service interface ──────────────────────── */
 export const collectionService = {
   ...base,
 

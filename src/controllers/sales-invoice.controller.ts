@@ -1,3 +1,4 @@
+// src/controllers/sales-invoice.controller.ts
 import { Request, Response, NextFunction } from "express";
 import { salesInvoiceService } from "../services/sales-invoice.service";
 import { createCrudController } from "./crud.controller";
@@ -11,7 +12,7 @@ function getUserId(req: Request): string | null {
 export const salesInvoiceController = {
   ...createCrudController(salesInvoiceService),
 
-    /* ================================
+  /* ================================
      LIST (with date range support)
      GET /sales-invoices?fromDate=YYYY-MM-DD&toDate=YYYY-MM-DD
   ================================= */
@@ -28,12 +29,10 @@ export const salesInvoiceController = {
         q,
       } = req.query as Record<string, string | undefined>;
 
-      // Explicitly re-apply dimension filters
       if (status && status !== "ALL") filter.status = status;
       if (paymentStatus && paymentStatus !== "ALL")
         filter.paymentStatus = paymentStatus;
 
-      // 🆕 Translate fromDate/toDate → invoiceDate range (Asia/Dhaka)
       if (fromDate || toDate) {
         filter.invoiceDate = {};
         if (fromDate) {
@@ -55,7 +54,48 @@ export const salesInvoiceController = {
         sort: pq.sort || "-createdAt",
         select: pq.select,
         populate: pq.populate,
-        q: pq.q ?? (typeof q === "string" ? q : undefined),
+        q: pq.q || (typeof q === "string" ? q : undefined),
+      });
+
+      res.json({ success: true, ...result });
+      return;
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  /* ============================================================
+     🆕 LIST FOR COLLECTION
+     GET /sales-invoices/for-collection?customerId=...&limit=1000
+     Returns each invoice with:
+       - balanceAmount           (raw = grandTotal − paidAmount)
+       - returnedAmount          (sum of COMPLETED returns)
+       - effectiveBalanceAmount  (balanceAmount − returnedAmount)
+  ============================================================ */
+  listForCollection: async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      const { customerId, page, limit, sort } = req.query as Record<
+        string,
+        string | undefined
+      >;
+
+      if (!customerId) {
+        res.status(400).json({
+          success: false,
+          message: "customerId is required",
+        });
+        return;
+      }
+
+      const result = await salesInvoiceService.listForCollection({
+        customerId,
+        page: page ? Number(page) : undefined,
+        limit: limit ? Number(limit) : undefined,
+        sort,
       });
 
       res.json({ success: true, ...result });
