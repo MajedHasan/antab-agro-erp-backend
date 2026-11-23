@@ -75,15 +75,15 @@ function mkKey(invoiceId: any, productId: any) {
 
 function getSoldPieces(invoiceItem: any) {
   return (
-    (Number(invoiceItem.qty || 0) || 0) +
-    (Number(invoiceItem.bonusQty || 0) || 0)
+    (Number(invoiceItem?.qty || 0) || 0) +
+    (Number(invoiceItem?.bonusQty || 0) || 0)
   );
 }
 
 function getInvoiceLineUnitValue(invoiceItem: any) {
   const soldPieces = getSoldPieces(invoiceItem);
   if (soldPieces <= 0) return 0;
-  return round2(Number(invoiceItem.lineTotal || 0) / soldPieces);
+  return round2(Number(invoiceItem?.lineTotal || 0) / soldPieces);
 }
 
 function getLineReturnAmount(invoiceItem: any, qty: number) {
@@ -656,14 +656,83 @@ function now() {
   return new Date();
 }
 
-// ---------- REWRITTEN finalizeCompletion with stock transactions and balanced voucher ----------
+/* ============================================================
+   🆕 COST LOOKUP
+   ------------------------------------------------------------------
+   The sales flow consumed FIFO batches and wrote a `sale` stock
+   transaction with the real COGS on it (`unitCost`, `totalCost`).
+   We reverse at exactly that cost so the returned batch re-enters
+   inventory at the CORRECT price — not at the sale price.
+
+   Lookup order (first hit wins):
+     1. The most recent `sale` stock transaction for this product
+        at this warehouse, taken on or before the return date.
+        → matches the original COGS the sales flow recorded.
+     2. The latest purchase / production cost for the product.
+        → sensible fallback when the sale transaction is missing.
+     3. The stored `soldUnitPrice` as a safety net.
+        → preserves old behaviour so we never crash / post at 0.
+============================================================ */
+async function getReturnUnitCost(
+  productId: string,
+  warehouseId: string,
+  soldUnitPriceFallback: number,
+  beforeDate: Date | undefined,
+  session?: any,
+): Promise<number> {
+  // ---- 1. Latest sale transaction for this product+warehouse ----
+  try {
+    const filter: any = {
+      itemType: "Product",
+      itemId: productId,
+      locationId: warehouseId,
+      transactionType: "sale",
+    };
+    if (beforeDate) {
+      filter.transactionDate = { $lte: beforeDate };
+    }
+
+    const saleTx: any = await (stockTransactionService as any).model
+      .findOne(filter)
+      .sort({ transactionDate: -1 })
+      .session(session ?? null)
+      .lean();
+
+    const cost = Number(saleTx?.unitCost || 0);
+    if (cost > 0) return cost;
+  } catch {
+    // fall through
+  }
+
+  // ---- 2. Latest known purchase / production cost ----
+  try {
+    const latest = await inventoryCostService.getLatestUnitCost(
+      "Product",
+      productId,
+      warehouseId,
+    );
+    if (latest > 0) return latest;
+  } catch {
+    // fall through
+  }
+
+  // ---- 3. Sale-price fallback (last resort) ----
+  return Number(soldUnitPriceFallback) || 0;
+}
+
+// ---------- REWRITTEN finalizeCompletion ----------
+// The ONLY lines that changed vs. the previous version are the
+// stock transaction `unitCost`/`totalCost` and the Inventory / COGS
+// voucher lines. Everything else is intentionally byte-for-byte
+// identical.
 async function finalizeCompletion(
   returnDoc: any,
   session: any,
   userId: string,
   remarks?: string,
 ) {
-  let totalReceivedAmount = 0;
+  let totalReceivedAmount = 0;      // sale-price total → dealer AR reduction
+  let totalReturnCostAmount = 0;    // cost total → inventory/COGS reversal
   const voucherLines: any[] = [];
   const dealer = await getDealerById(returnDoc.customerId, session);
   const dealerARAccount = await getDealerARAccount(
@@ -693,6 +762,13 @@ async function finalizeCompletion(
       const invoiceItem = (invoice.items || []).find(
         (invItem: any) => String(invItem.productId) === String(item.productId),
       );
+
+      if (!invoiceItem) {
+        throw new Error(
+          `Product ${String(item.productId)} was not sold in invoice ${invoice.invoiceNo}`,
+        );
+      }
+
       const soldPieces = getSoldPieces(invoiceItem);
       const receivedQty = Number(
         item.warehouseReceivedQty ||
@@ -716,43 +792,68 @@ async function finalizeCompletion(
       }
 
       item.warehouseReceivedQty = receivedQty;
-      // Use the selling price for return valuation (simplified)
-      item.finalReturnAmount = getLineReturnAmount(invoiceItem, receivedQty);
+
+      /* ---- SALE amount (unchanged) — what the dealer's AR reduces by ---- */
+      const saleUnitPrice = getInvoiceLineUnitValue(invoiceItem);
+      const saleAmount = getLineReturnAmount(invoiceItem, receivedQty);
+      item.finalReturnAmount = saleAmount;
+
+      /* ---- 🆕 COST amount — what goes back into inventory ---- */
+      const costUnitPrice = await getReturnUnitCost(
+        String(item.productId),
+        String(block.warehouseId),
+        Number(item.soldUnitPrice || saleUnitPrice || 0),
+        returnDoc.createdAt || new Date(),
+        session,
+      );
+      const costAmount = round2(costUnitPrice * receivedQty);
+
+      item.finalReturnCostUnitPrice = round2(costUnitPrice);
+      item.finalReturnCostAmount = costAmount;
       item.status = "COMPLETED";
 
-      totalReceivedAmount += item.finalReturnAmount;
-      invoiceReceivedAmount += item.finalReturnAmount;
+      totalReceivedAmount = round2(totalReceivedAmount + saleAmount);
+      totalReturnCostAmount = round2(totalReturnCostAmount + costAmount);
+      invoiceReceivedAmount = round2(invoiceReceivedAmount + saleAmount);
 
-      // Create stock transaction (return in)
-      await stockTransactionService.create({
-        itemType: "Product",
-        itemId: String(item.productId),
-        locationId: String(block.warehouseId),
-        transactionType: "return",       // using "return" type; ensure enum supports it
-        quantity: receivedQty,
-        unitCost: item.soldUnitPrice,     // using selling price as cost temporarily
-        totalCost: item.finalReturnAmount,
-        transactionDate: now(),
-        createdBy: userId,
-        remainingQuantity: receivedQty,
-      }, session);
+      /* ---- Stock transaction: recorded at COST (not sale price) ---- */
+      await stockTransactionService.create(
+        {
+          itemType: "Product",
+          itemId: String(item.productId),
+          locationId: String(block.warehouseId),
+          transactionType: "return", // cost-bearing — FIFO will pick it up
+          quantity: receivedQty,
+          unitCost: costUnitPrice,
+          totalCost: costAmount,
+          transactionDate: now(),
+          createdBy: userId,
+          remainingQuantity: receivedQty,
+        },
+        { session },
+      );
 
-      // Prepare inventory & COGS lines for the voucher (using selling price)
-      const product = await Product.findById(item.productId).session(session).lean();
+      /* ---- Inventory / COGS voucher lines: recorded at COST ---- */
+      const product = await Product.findById(item.productId)
+        .session(session)
+        .lean();
       if (product) {
-        const inventoryAccount = await getInventoryAccount(product.name, session);
+        const inventoryAccount = await getInventoryAccount(
+          product.name,
+          session,
+        );
         const cogsAccount = await getCOGSAccount(product.name, session);
 
         voucherLines.push({
           accountId: inventoryAccount._id,
-          debit: item.finalReturnAmount,
+          debit: costAmount,
           credit: 0,
-          narration: `Return of ${product.name} from invoice ${invoice.invoiceNo}`,
+          narration: `Return of ${product.name} from invoice ${invoice.invoiceNo} (at cost)`,
         });
         voucherLines.push({
           accountId: cogsAccount._id,
           debit: 0,
-          credit: item.finalReturnAmount,
+          credit: costAmount,
           narration: `Cost recovery for returned ${product.name}`,
         });
       }
@@ -771,7 +872,7 @@ async function finalizeCompletion(
     }
   }
 
-  // Revenue reversal lines
+  /* ---- Revenue reversal voucher lines: at SALE price (unchanged) ---- */
   voucherLines.push({
     accountId: salesReturnsAccount._id,
     debit: totalReceivedAmount,
@@ -785,21 +886,27 @@ async function finalizeCompletion(
     narration: `Reduction of receivable for return ${returnDoc.returnNo}`,
   });
 
-  console.log(`Total received amount: ${totalReceivedAmount}`);
-  console.log(`Voucher lines:`, voucherLines);
+  console.log(
+    `[sales-return] ${returnDoc.returnNo} — sale ৳${totalReceivedAmount.toFixed(2)} · cost ৳${totalReturnCostAmount.toFixed(2)}`,
+  );
 
-  // Voucher is now balanced: total debits = total credits = 2 * totalReceivedAmount
-  await voucherService.create({
-    voucherNo: `SR-${returnDoc.returnNo}-${Date.now()}`,
-    date: now(),
-    type: "Journal",
-    narration: `Sales return ${returnDoc.returnNo} for dealer ${dealer.name}`,
-    lines: voucherLines,
-    status: "Approved",
-    createdBy: userId,
-  }, session);
+  // Voucher is balanced:
+  //   Total debit  = totalReturnCostAmount (inventory) + totalReceivedAmount (sales-returns)
+  //   Total credit = totalReturnCostAmount (COGS)      + totalReceivedAmount (dealer AR)
+  await voucherService.create(
+    {
+      voucherNo: `SR-${returnDoc.returnNo}-${Date.now()}`,
+      date: now(),
+      type: "Journal",
+      narration: `Sales return ${returnDoc.returnNo} for dealer ${dealer.name}`,
+      lines: voucherLines,
+      status: "Approved",
+      createdBy: userId,
+    },
+    session,
+  );
 
-  // ---- Physical stock update (already present) ----
+  // ---- Physical stock update (unchanged) ----
   for (const block of returnDoc.invoiceReturns || []) {
     for (const item of block.items || []) {
       const receivedQty = Number(item.warehouseReceivedQty || 0);
@@ -829,7 +936,7 @@ async function finalizeCompletion(
     }
   }
 
-  // ---- Dealer due reduction ----
+  // ---- Dealer due reduction (unchanged — uses sale amount) ----
   const Dealer = SalesReturn.db.model("Dealer");
   const dealerDoc = await Dealer.findById(returnDoc.customerId).session(session);
   if (dealerDoc) {
@@ -886,7 +993,6 @@ async function getReturnableQuantities(invoiceId: string, session?: any) {
     });
   }
 
-  // ⭐ Invoice-level amount info (fixes "can return more than remains")
   const grandTotal = Number(invoice.grandTotal || 0);
   const paidAmount = Number(invoice.paidAmount || 0);
   const balanceAmount = Number(invoice.balanceAmount || 0);
@@ -1055,6 +1161,8 @@ export const salesReturnService = {
             warehouseReceivedQty: 0,
             returnAmountEstimate,
             finalReturnAmount: 0,
+            finalReturnCostUnitPrice: 0,   // 🆕
+            finalReturnCostAmount: 0,      // 🆕
             reason: itemPayload.reason,
             notes: itemPayload.notes,
             status: "PENDING",

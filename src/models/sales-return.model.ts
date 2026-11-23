@@ -47,6 +47,12 @@ export interface ISalesReturnItem {
   returnAmountEstimate: number;
   finalReturnAmount: number;
 
+  // 🆕 Cost tracking — used for inventory & COGS reversal.
+  //    Captured from the ORIGINAL sale stock transaction so FIFO
+  //    batches are restored at their real COGS, not at sale price.
+  finalReturnCostUnitPrice: number;
+  finalReturnCostAmount: number;
+
   reason?: string;
   notes?: string;
 
@@ -199,6 +205,10 @@ const SalesReturnItemSchema = new Schema<ISalesReturnItem>(
 
     returnAmountEstimate: { type: Number, default: 0, min: 0 },
     finalReturnAmount: { type: Number, default: 0, min: 0 },
+
+    // 🆕 Cost tracking
+    finalReturnCostUnitPrice: { type: Number, default: 0, min: 0 },
+    finalReturnCostAmount: { type: Number, default: 0, min: 0 },
 
     reason: { type: String },
     notes: { type: String },
