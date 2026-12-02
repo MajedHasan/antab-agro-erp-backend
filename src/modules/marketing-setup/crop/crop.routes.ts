@@ -20,6 +20,7 @@ router.delete(
 );
 
 // Complete Crop hierarchy
+router.get("/hierarchy", cropController.getAllHierarchies);
 router.get("/:id/hierarchy", cropController.getHierarchy);
 
 export default router;

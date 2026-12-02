@@ -20,10 +20,22 @@ const prescriptionSchema = new mongoose.Schema(
       trim: true,
     },
 
+    cropId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Crop",
+      required: true,
+    },
+
     cropName: {
       type: String,
       required: true,
       trim: true,
+    },
+
+    pestTypeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "PestType",
+      required: true,
     },
 
     pestTypeName: {
@@ -32,10 +44,22 @@ const prescriptionSchema = new mongoose.Schema(
       trim: true,
     },
 
+    solutionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Solution",
+      required: true,
+    },
+
     solutionName: {
       type: String,
       required: true,
       trim: true,
+    },
+
+    doseId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "SolutionDose",
+      required: true,
     },
 
     doseName: {
@@ -70,5 +94,13 @@ const prescriptionSchema = new mongoose.Schema(
     timestamps: true,
   },
 );
+
+prescriptionSchema.index({ cropId: 1 });
+prescriptionSchema.index({ pestTypeId: 1 });
+prescriptionSchema.index({ solutionId: 1 });
+prescriptionSchema.index({ doseId: 1 });
+prescriptionSchema.index({ createdBy: 1 });
+prescriptionSchema.index({ smsStatus: 1 });
+prescriptionSchema.index({ createdAt: -1 });
 
 export default mongoose.model("Prescription", prescriptionSchema);

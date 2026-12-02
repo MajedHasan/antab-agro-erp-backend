@@ -172,9 +172,9 @@ export const cropService = {
     return this.getPestTypes(cropId);
   },
 
-  /* =====================================================
-     GET COMPLETE CROP HIERARCHY
-  ====================================================== */
+/* =====================================================
+     GET COMPLETE CROP HIERARCHY (Single Crop)
+   ====================================================== */
 
   async getHierarchy(cropId: string) {
     if (!cropId) {
@@ -196,5 +196,83 @@ export const cropService = {
       crop,
       pestTypes,
     };
+  },
+
+  /* =====================================================
+     GET ALL CROPS HIERARCHY (All Crops)
+   ====================================================== */
+
+  async getAllHierarchies() {
+    const crops = await Crop.find({
+      deletedAt: { $exists: false },
+    })
+      .sort({ name: 1 })
+      .lean();
+
+    const results = await Promise.all(
+      crops.map(async (crop) => {
+        const pestTypeRelations = await CropPestType.find({
+          cropId: crop._id,
+        })
+          .populate({
+            path: "pestTypeId",
+            match: {
+              deletedAt: { $exists: false },
+            },
+          })
+          .lean();
+
+        const pestTypes = pestTypeRelations
+          .map((rel: any) => rel.pestTypeId)
+          .filter(Boolean);
+
+        const pestTypesWithSolutions = await Promise.all(
+          pestTypes.map(async (pestType: any) => {
+            const solutionRelations = await (await import("../pestSolution/pestSolution.model")).default.find({
+              pestTypeId: pestType._id,
+            })
+              .populate({
+                path: "solutionId",
+                match: {
+                  deletedAt: { $exists: false },
+                },
+              })
+              .lean();
+
+            const solutions = solutionRelations
+              .map((rel: any) => rel.solutionId)
+              .filter(Boolean);
+
+            const solutionsWithDoses = await Promise.all(
+              solutions.map(async (solution: any) => {
+                const doses = await (await import("../solutionDose/solutionDose.model")).default.find({
+                  solutionId: solution._id,
+                  deletedAt: { $exists: false },
+                })
+                  .sort({ amount: 1 })
+                  .lean();
+
+                return {
+                  solution,
+                  doses,
+                };
+              })
+            );
+
+            return {
+              pestType,
+              solutions: solutionsWithDoses,
+            };
+          })
+        );
+
+        return {
+          crop,
+          pestTypes: pestTypesWithSolutions,
+        };
+      })
+    );
+
+    return results;
   },
 };

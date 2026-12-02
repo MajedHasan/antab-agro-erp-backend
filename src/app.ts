@@ -86,6 +86,7 @@ import ledgerRoutes from "./routes/ledger.routes";
 import dealerLedgerRoutes from "./modules/dealer/ledger/dealer-ledger.routes";
 
 import marketingRoutes from "./modules/marketing-setup/marketing.routes";
+import campaignRoutes from "./modules/campaign/campaign.routes";
 
 
 /* ===== REPORTS ===== */
@@ -211,6 +212,7 @@ app.use("/api/grs", requireAuth, goodReceiptRoutes);
 app.use("/api/tada", requireAuth, tadaRoutes);
 app.use("/api/prescriptions", requireAuth, prescriptionRoutes);
 app.use("/api/marketing", requireAuth, marketingRoutes);
+app.use("/api/campaigns", requireAuth, campaignRoutes);
 
 /* ===== ACCOUNTS ===== */
 app.use("/api/accounts", accountRoutes);

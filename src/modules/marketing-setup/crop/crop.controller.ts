@@ -149,9 +149,30 @@ export const cropController = {
     }
   },
 
+/* =====================================================
+     GET ALL CROPS HIERARCHY
+   ====================================================== */
+
+  getAllHierarchies: async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ) => {
+    try {
+      const data = await cropService.getAllHierarchies();
+
+      res.json({
+        success: true,
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
   /* =====================================================
-     GET COMPLETE CROP HIERARCHY
-  ====================================================== */
+     GET SINGLE CROP HIERARCHY
+   ====================================================== */
 
   getHierarchy: async (
     req: Request,
@@ -159,10 +180,7 @@ export const cropController = {
     next: NextFunction
   ) => {
     try {
-      const data =
-        await cropService.getHierarchy(
-          req.params.id
-        );
+      const data = await cropService.getHierarchy(req.params.id);
 
       res.json({
         success: true,

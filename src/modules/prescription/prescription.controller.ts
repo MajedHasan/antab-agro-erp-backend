@@ -1,11 +1,15 @@
-// modules/prescription/prescription.controller.ts
-
 import { Request, Response, NextFunction } from "express";
 import { createCrudController } from "../../controllers/crud.controller";
 import { prescriptionService } from "./prescription.service";
 
 const base = createCrudController(prescriptionService, {
-  defaultPopulate: [{ path: "createdBy", select: "name mobileNo role" }],
+  defaultPopulate: [
+    { path: "createdBy", select: "name mobileNo role" },
+    { path: "cropId", select: "name" },
+    { path: "pestTypeId", select: "name" },
+    { path: "solutionId", select: "name" },
+    { path: "doseId", select: "amount unit frequency duration" },
+  ],
 });
 
 function getUser(req: Request): any {
@@ -15,28 +19,19 @@ function getUser(req: Request): any {
 export const prescriptionController = {
   ...base,
 
-  /**
-   * 🔹 Preview Message (NO DB SAVE)
-   */
   async preview(req: Request, res: Response, next: NextFunction) {
     try {
-      const previewMessageBn = prescriptionService.buildPreviewMessage(
-        req.body,
-      );
+      const { previewMessageBn, names } = await prescriptionService.buildPreviewMessage(req.body);
 
       res.json({
         success: true,
-        data: { previewMessageBn },
+        data: { previewMessageBn, ...names },
       });
     } catch (error) {
       next(error);
     }
   },
 
-  /**
-   * 🔹 Create Prescription + Send SMS
-   * ⚠️ Override base.create (VERY IMPORTANT)
-   */
   async create(req: Request, res: Response, next: NextFunction) {
     try {
       const user = getUser(req);
@@ -62,9 +57,6 @@ export const prescriptionController = {
     }
   },
 
-  /**
-   * 🔹 Salesperson: Get My Prescriptions
-   */
   async getMy(req: Request, res: Response, next: NextFunction) {
     try {
       const user = getUser(req);
@@ -90,10 +82,6 @@ export const prescriptionController = {
     }
   },
 
-  /**
-   * 🔹 Admin: Get All Prescriptions
-   * (Optional override if you want control over filters)
-   */
   async getAll(req: Request, res: Response, next: NextFunction) {
     try {
       const data = await prescriptionService.getAllPrescriptions(req.query);
