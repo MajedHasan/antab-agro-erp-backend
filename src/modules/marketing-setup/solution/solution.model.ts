@@ -5,6 +5,7 @@ import mongoose, { Document, Schema } from "mongoose";
 export interface ISolution extends Document {
   name: string;
   status: "active" | "inactive";
+  deletedAt?: Date;
   createdBy?: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -25,6 +26,7 @@ const solutionSchema = new Schema<ISolution>(
       default: "active",
       index: true,
     },
+    deletedAt: { type: Date },
 
     createdBy: {
       type: Schema.Types.ObjectId,

@@ -5,7 +5,7 @@ import mongoose, { Document, Schema } from "mongoose";
 export type DoseUnit = "ml/L" | "g/L";
 
 export interface ISolutionDose extends Document {
-  solutionId: mongoose.Types.ObjectId;
+  solutionId?: mongoose.Types.ObjectId | null;
 
   amount: number;
   unit: DoseUnit;
@@ -14,6 +14,7 @@ export interface ISolutionDose extends Document {
   duration?: string;
 
   status: "active" | "inactive";
+  deletedAt?: Date;
 
   createdBy?: mongoose.Types.ObjectId;
 
@@ -26,8 +27,8 @@ const solutionDoseSchema = new Schema<ISolutionDose>(
     solutionId: {
       type: Schema.Types.ObjectId,
       ref: "Solution",
-      required: true,
       index: true,
+      default: null,
     },
 
     amount: {
@@ -58,6 +59,7 @@ const solutionDoseSchema = new Schema<ISolutionDose>(
       default: "active",
       index: true,
     },
+    deletedAt: { type: Date },
 
     createdBy: {
       type: Schema.Types.ObjectId,
@@ -77,6 +79,9 @@ solutionDoseSchema.index(
   },
   {
     unique: true,
+    partialFilterExpression: {
+      solutionId: { $type: "objectId" },
+    },
   }
 );
 

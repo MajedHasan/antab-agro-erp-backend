@@ -15,15 +15,47 @@ const base = createCrudService(SolutionDose, {
     },
   ],
 
+  searchFields: ["unit", "frequency", "duration"],
+
   allowedFilterFields: [
     "solutionId",
+    "amount",
     "unit",
     "status",
+    "frequency",
+    "duration",
+    "deletedAt",
   ],
 });
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export const solutionDoseService = {
   ...base,
+
+  async list(options: any = {}) {
+    const term = String(options.q ?? "").trim();
+    if (!term) return base.list(options);
+
+    const clauses: Record<string, unknown>[] = [
+      { unit: new RegExp(escapeRegex(term), "i") },
+      { frequency: new RegExp(escapeRegex(term), "i") },
+      { duration: new RegExp(escapeRegex(term), "i") },
+    ];
+    const amount = Number(term);
+    if (Number.isFinite(amount)) clauses.push({ amount });
+
+    return base.list({
+      ...options,
+      filter: {
+        ...options.filter,
+        $or: clauses,
+      },
+      q: undefined,
+    });
+  },
 
   /* =====================================================
      GET DOSES FOR SOLUTION
@@ -43,6 +75,7 @@ export const solutionDoseService = {
 
     const filter: any = {
       solutionId,
+      deletedAt: { $exists: false },
     };
 
     if (activeOnly) {

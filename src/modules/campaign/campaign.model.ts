@@ -4,6 +4,19 @@ export type CampaignChannel = "SMS" | "VOICE" | "WHATSAPP" | "EMAIL";
 export type CampaignStatus = "DRAFT" | "SCHEDULED" | "RUNNING" | "COMPLETED" | "CANCELLED" | "PAUSED";
 export type CampaignTriggerType = "MANUAL" | "SCHEDULED" | "RECURRING";
 
+export interface ICampaignAudienceSegment {
+  operator: "AND" | "OR";
+  filters: {
+    cropIds: Types.ObjectId[];
+    pestTypeIds: Types.ObjectId[];
+    solutionIds: Types.ObjectId[];
+    doseIds: Types.ObjectId[];
+    dateFrom?: Date;
+    dateTo?: Date;
+    smsStatus: string[];
+  };
+}
+
 export interface IMessageSequence {
   _id: Types.ObjectId;
   order: number;
@@ -33,6 +46,7 @@ export interface ICampaign extends Document {
     dateTo?: Date;
     smsStatus?: string[];
   };
+  audienceSegments: ICampaignAudienceSegment[];
   targetFarmerIds?: Types.ObjectId[]; // For CUSTOM_LIST
   estimatedReach: number;
 
@@ -63,6 +77,7 @@ export interface ICampaign extends Document {
   // Scheduling
   triggerType: CampaignTriggerType;
   scheduledAt?: Date;
+  endDate?: Date;
   recurringPattern?: {
     frequency: "DAILY" | "WEEKLY" | "MONTHLY";
     interval: number;
@@ -170,6 +185,21 @@ const CampaignSchema = new Schema<ICampaign>(
       dateTo: { type: Date },
       smsStatus: [{ type: String }],
     },
+    audienceSegments: [
+      {
+        _id: false,
+        operator: { type: String, enum: ["AND", "OR"], default: "AND" },
+        filters: {
+          cropIds: [{ type: Schema.Types.ObjectId, ref: "Crop" }],
+          pestTypeIds: [{ type: Schema.Types.ObjectId, ref: "PestType" }],
+          solutionIds: [{ type: Schema.Types.ObjectId, ref: "Solution" }],
+          doseIds: [{ type: Schema.Types.ObjectId, ref: "SolutionDose" }],
+          dateFrom: { type: Date },
+          dateTo: { type: Date },
+          smsStatus: [{ type: String }],
+        },
+      },
+    ],
     targetFarmerIds: [{ type: Schema.Types.ObjectId, ref: "Prescription" }],
     estimatedReach: { type: Number, default: 0 },
 
@@ -186,6 +216,7 @@ const CampaignSchema = new Schema<ICampaign>(
       default: "MANUAL",
     },
     scheduledAt: { type: Date },
+    endDate: { type: Date },
     recurringPattern: {
       frequency: { type: String, enum: ["DAILY", "WEEKLY", "MONTHLY"] },
       interval: { type: Number, default: 1 },

@@ -3,6 +3,9 @@
 import Crop from "./crop.model";
 import CropPestType from "../cropPestType/cropPestType.model";
 import PestType from "../pestType/pestType.model";
+import PestSolution from "../pestSolution/pestSolution.model";
+import Solution from "../solution/solution.model";
+import SolutionDose from "../solutionDose/solutionDose.model";
 import { createCrudService } from "../../../services/crud.service";
 
 /* =========================================================
@@ -16,8 +19,39 @@ const base = createCrudService(Crop, {
 
   searchFields: ["name"],
 
-  allowedFilterFields: ["name", "status"],
+  allowedFilterFields: ["name", "status", "deletedAt"],
 });
+
+async function buildPestTypeHierarchy(pestType: any) {
+  const solutionRelations = await PestSolution.find({
+    pestTypeId: pestType._id,
+  })
+    .populate({
+      path: "solutionId",
+      match: { deletedAt: { $exists: false } },
+    })
+    .lean();
+
+  const solutions = solutionRelations
+    .map((relation: any) => relation.solutionId)
+    .filter(Boolean);
+
+  return {
+    pestType,
+    solutions: await Promise.all(
+      solutions.map(async (solution: any) => ({
+        solution,
+        doses: await SolutionDose.find({
+          solutionId: solution._id,
+          status: "active",
+          deletedAt: { $exists: false },
+        })
+          .sort({ amount: 1, unit: 1 })
+          .lean(),
+      })),
+    ),
+  };
+}
 
 /* =========================================================
    EXTENDED CROP SERVICE
@@ -194,7 +228,7 @@ export const cropService = {
 
     return {
       crop,
-      pestTypes,
+      pestTypes: await Promise.all(pestTypes.map(buildPestTypeHierarchy)),
     };
   },
 
@@ -227,43 +261,7 @@ export const cropService = {
           .filter(Boolean);
 
         const pestTypesWithSolutions = await Promise.all(
-          pestTypes.map(async (pestType: any) => {
-            const solutionRelations = await (await import("../pestSolution/pestSolution.model")).default.find({
-              pestTypeId: pestType._id,
-            })
-              .populate({
-                path: "solutionId",
-                match: {
-                  deletedAt: { $exists: false },
-                },
-              })
-              .lean();
-
-            const solutions = solutionRelations
-              .map((rel: any) => rel.solutionId)
-              .filter(Boolean);
-
-            const solutionsWithDoses = await Promise.all(
-              solutions.map(async (solution: any) => {
-                const doses = await (await import("../solutionDose/solutionDose.model")).default.find({
-                  solutionId: solution._id,
-                  deletedAt: { $exists: false },
-                })
-                  .sort({ amount: 1 })
-                  .lean();
-
-                return {
-                  solution,
-                  doses,
-                };
-              })
-            );
-
-            return {
-              pestType,
-              solutions: solutionsWithDoses,
-            };
-          })
+          pestTypes.map(buildPestTypeHierarchy),
         );
 
         return {

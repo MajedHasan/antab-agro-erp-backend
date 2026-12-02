@@ -17,7 +17,7 @@ const base = createCrudService(PestType, {
 
   searchFields: ["name"],
 
-  allowedFilterFields: ["name", "status"],
+  allowedFilterFields: ["name", "status", "deletedAt"],
 });
 
 /* =========================================================

@@ -9,6 +9,13 @@ const base = createCrudController(prescriptionService, {
     { path: "pestTypeId", select: "name" },
     { path: "solutionId", select: "name" },
     { path: "doseId", select: "amount unit frequency duration" },
+    { path: "crops.cropId", select: "name" },
+    { path: "crops.pests.pestTypeId", select: "name" },
+    { path: "crops.pests.solutions.solutionId", select: "name" },
+    {
+      path: "crops.pests.solutions.doses.doseId",
+      select: "amount unit frequency duration",
+    },
   ],
 });
 
@@ -37,10 +44,11 @@ export const prescriptionController = {
       const user = getUser(req);
 
       if (!user?.userId) {
-        return res.status(401).json({
+        res.status(401).json({
           success: false,
           message: "Unauthorized",
         });
+        return;
       }
 
       const data = await prescriptionService.createPrescription(
@@ -51,6 +59,22 @@ export const prescriptionController = {
       res.status(201).json({
         success: true,
         data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async update(req: Request, res: Response, next: NextFunction) {
+    try {
+      const updated = await prescriptionService.updatePrescription(
+        req.params.id,
+        req.body,
+      );
+
+      res.json({
+        success: true,
+        data: updated,
       });
     } catch (error) {
       next(error);

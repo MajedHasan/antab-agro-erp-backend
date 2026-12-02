@@ -27,23 +27,115 @@ function getDefaultStats(): ICampaign["stats"] {
   };
 }
 
-async function calculateEstimatedReach(filters: any): Promise<number> {
-  const filter: any = {};
-  if (filters.cropIds?.length) filter.cropId = { $in: filters.cropIds };
-  if (filters.pestTypeIds?.length) filter.pestTypeId = { $in: filters.pestTypeIds };
-  if (filters.solutionIds?.length) filter.solutionId = { $in: filters.solutionIds };
-  if (filters.doseIds?.length) filter.doseId = { $in: filters.doseIds };
-  if (filters.dateFrom || filters.dateTo) {
-    filter.createdAt = {};
-    if (filters.dateFrom) filter.createdAt.$gte = new Date(filters.dateFrom);
-    if (filters.dateTo) filter.createdAt.$lte = new Date(filters.dateTo);
-  }
-  if (filters.smsStatus?.length) filter.smsStatus = { $in: filters.smsStatus };
+function buildPrescriptionFilter(filters: any = {}) {
+  const and: any[] = [];
+  const idFilters = {
+    cropIds: filters.cropIds || [],
+    pestTypeIds: filters.pestTypeIds || [],
+    solutionIds: filters.solutionIds || [],
+    doseIds: filters.doseIds || [],
+  };
+  const hasIdFilters = Object.values(idFilters).some((ids: any) => ids.length > 0);
 
-  // Get unique farmers from prescriptions
-  const prescriptions = await Prescription.find(filter).select("farmerMobile").lean();
-  const uniqueMobiles = new Set(prescriptions.map((p: any) => p.farmerMobile));
-  return uniqueMobiles.size;
+  if (hasIdFilters) {
+    const flatFilter: Record<string, unknown> = {};
+    if (idFilters.cropIds.length) flatFilter.cropId = { $in: idFilters.cropIds };
+    if (idFilters.pestTypeIds.length) flatFilter.pestTypeId = { $in: idFilters.pestTypeIds };
+    if (idFilters.solutionIds.length) flatFilter.solutionId = { $in: idFilters.solutionIds };
+    if (idFilters.doseIds.length) flatFilter.doseId = { $in: idFilters.doseIds };
+
+    const solutionMatch: Record<string, unknown> = {};
+    if (idFilters.solutionIds.length) solutionMatch.solutionId = { $in: idFilters.solutionIds };
+    if (idFilters.doseIds.length) {
+      solutionMatch.doses = { $elemMatch: { doseId: { $in: idFilters.doseIds } } };
+    }
+
+    const pestMatch: Record<string, unknown> = {};
+    if (idFilters.pestTypeIds.length) pestMatch.pestTypeId = { $in: idFilters.pestTypeIds };
+    if (Object.keys(solutionMatch).length) {
+      pestMatch.solutions = { $elemMatch: solutionMatch };
+    }
+
+    const cropMatch: Record<string, unknown> = {};
+    if (idFilters.cropIds.length) cropMatch.cropId = { $in: idFilters.cropIds };
+    if (Object.keys(pestMatch).length) {
+      cropMatch.pests = { $elemMatch: pestMatch };
+    }
+
+    and.push({
+      $or: [flatFilter, { crops: { $elemMatch: cropMatch } }],
+    });
+  }
+
+  const createdAt: Record<string, Date> = {};
+  if (filters.dateFrom) createdAt.$gte = new Date(filters.dateFrom);
+  if (filters.dateTo) {
+    const endExclusive = new Date(filters.dateTo);
+    endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+    createdAt.$lt = endExclusive;
+  }
+  if (Object.keys(createdAt).length) and.push({ createdAt });
+  if (filters.smsStatus?.length) and.push({ smsStatus: { $in: filters.smsStatus } });
+  and.push({ farmerMobile: { $nin: ["", null] } });
+
+  return and.length ? { $and: and } : {};
+}
+
+function uniqueMobileSet(values: unknown[]): Set<string> {
+  return new Set(
+    values
+      .filter((mobile): mobile is string => typeof mobile === "string")
+      .map((mobile) => mobile.trim())
+      .filter(Boolean),
+  );
+}
+
+async function getUniqueFarmerMobiles(filters: any = {}) {
+  const mobiles = await Prescription.distinct(
+    "farmerMobile",
+    buildPrescriptionFilter(filters),
+  );
+  return uniqueMobileSet(mobiles);
+}
+
+async function calculateEstimatedReach(
+  filters: any = {},
+  audienceSegments: any[] = [],
+  targetType: ICampaign["targetType"] = "PRESCRIPTION_FARMERS",
+  targetFarmerIds: string[] = [],
+): Promise<number> {
+  if (targetType === "CUSTOM_LIST") {
+    if (!targetFarmerIds.length) return 0;
+    const mobiles: unknown[] = await Prescription.distinct("farmerMobile", {
+      _id: { $in: targetFarmerIds },
+      farmerMobile: { $nin: ["", null] },
+    });
+    return uniqueMobileSet(mobiles).size;
+  }
+
+  if (targetType === "ALL_FARMERS") {
+    return (await getUniqueFarmerMobiles()).size;
+  }
+
+  if (!audienceSegments.length) {
+    return (await getUniqueFarmerMobiles(filters)).size;
+  }
+
+  let matchedMobiles = new Set<string>();
+  for (const [index, segment] of audienceSegments.entries()) {
+    const current = await getUniqueFarmerMobiles(segment.filters);
+    if (index === 0) {
+      matchedMobiles = current;
+    } else if (segment.operator === "OR") {
+      matchedMobiles = new Set([...matchedMobiles, ...current]);
+    } else {
+      matchedMobiles = new Set(
+        [...matchedMobiles].filter((mobile) => current.has(mobile)),
+      );
+    }
+  }
+
+  return matchedMobiles.size;
 }
 
 function normalizeChannels(payload: Partial<ICampaign>): ICampaign["channels"] {
@@ -78,24 +170,68 @@ export const campaignService = {
   calculateEstimatedReach,
 
   async createWithReach(payload: Partial<ICampaign>, createdBy: string) {
-    const estimatedReach = await calculateEstimatedReach(payload.targetFilters || {});
+    const targetFilters =
+      payload.targetFilters || payload.audienceSegments?.[0]?.filters || {};
+    const estimatedReach = await calculateEstimatedReach(
+      targetFilters,
+      payload.audienceSegments,
+      payload.targetType,
+      payload.targetFarmerIds?.map(String),
+    );
     return base.create({
       ...payload,
+      targetFilters,
       channels: normalizeChannels(payload),
       estimatedReach,
       createdBy,
-      status: "DRAFT",
-      stats: getDefaultStats(),
+      status: payload.triggerType === "SCHEDULED" ? "SCHEDULED" : "DRAFT",
+      stats: { ...getDefaultStats(), totalTargets: estimatedReach },
     });
   },
 
   async updateWithReach(id: string, payload: Partial<ICampaign>) {
     const update: any = { ...payload };
+    const needsCurrent =
+      payload.targetFilters ||
+      payload.audienceSegments ||
+      payload.targetType ||
+      payload.targetFarmerIds ||
+      payload.triggerType;
+    const current = needsCurrent
+      ? await Campaign.findById(id).lean<ICampaign | null>()
+      : null;
+    if (needsCurrent && !current) return null;
+
     if (payload.channels) {
       update.channels = normalizeChannels(payload);
     }
-    if (payload.targetFilters) {
-      update.estimatedReach = await calculateEstimatedReach(payload.targetFilters);
+    if (
+      payload.targetFilters ||
+      payload.audienceSegments ||
+      payload.targetType ||
+      payload.targetFarmerIds
+    ) {
+      const targetFilters =
+        payload.targetFilters ||
+        payload.audienceSegments?.[0]?.filters ||
+        current?.targetFilters ||
+        {};
+      update.targetFilters = targetFilters;
+      update.estimatedReach = await calculateEstimatedReach(
+        targetFilters,
+        payload.audienceSegments || current?.audienceSegments || [],
+        payload.targetType || current?.targetType,
+        (payload.targetFarmerIds || current?.targetFarmerIds || []).map(String),
+      );
+      update["stats.totalTargets"] = update.estimatedReach;
+    }
+
+    if (
+      payload.triggerType &&
+      current &&
+      ["DRAFT", "SCHEDULED"].includes(current.status)
+    ) {
+      update.status = payload.triggerType === "SCHEDULED" ? "SCHEDULED" : "DRAFT";
     }
     return base.update(id, update);
   },
@@ -103,7 +239,7 @@ export const campaignService = {
   async getCampaignWithStats(id: string) {
     const campaign = await Campaign.findById(id)
       .populate("createdBy", "name mobileNo role")
-      .lean();
+      .lean<ICampaign | null>();
     return campaign;
   },
 
@@ -174,6 +310,7 @@ export const campaignService = {
       throw new Error("Campaign can only be started from DRAFT or SCHEDULED status");
     }
 
+    // Add provider dispatch/queue integration here when a delivery provider is configured.
     campaign.status = "RUNNING";
     campaign.startedAt = new Date();
     await campaign.save();
@@ -236,67 +373,49 @@ export const campaignService = {
 
   async getCampaignReport(id: string) {
     const campaign = await Campaign.findById(id)
-      .populate("createdBy", "name mobileNo role")
-      .lean();
+      .lean<ICampaign | null>();
 
-    if (!campaign) throw new Error("Campaign not found");
+    if (!campaign || Array.isArray(campaign)) return null;
 
-    // Calculate rates
-    const stats = campaign.stats;
-    const report = {
+    const stats = campaign.stats || getDefaultStats();
+    return {
       campaign,
       summary: {
-        totalTargets: stats.totalTargets,
-        totalSent: (stats.sms.sent || 0) + (stats.voice.initiated || 0) + (stats.whatsapp.sent || 0) + (stats.email.sent || 0),
-        totalDelivered: (stats.sms.delivered || 0) + (stats.voice.answered || 0) + (stats.whatsapp.delivered || 0) + (stats.email.opened || 0),
+        totalTargets: campaign.estimatedReach || stats.totalTargets || 0,
       },
       channels: {
-        sms: stats.sms ? {
-          sent: stats.sms.sent,
-          delivered: stats.sms.delivered,
-          failed: stats.sms.failed,
-          pending: stats.sms.pending,
-          deliveryRate: stats.sms.sent > 0 ? ((stats.sms.delivered / stats.sms.sent) * 100).toFixed(2) : "0",
-          openRate: stats.sms.sent > 0 ? ((stats.sms.opened / stats.sms.sent) * 100).toFixed(2) : "0",
-          clickRate: stats.sms.sent > 0 ? ((stats.sms.clicked / stats.sms.sent) * 100).toFixed(2) : "0",
-          replyRate: stats.sms.sent > 0 ? ((stats.sms.replied / stats.sms.sent) * 100).toFixed(2) : "0",
-          conversionRate: stats.sms.sent > 0 ? ((stats.sms.converted / stats.sms.sent) * 100).toFixed(2) : "0",
-        } : null,
-        voice: stats.voice ? {
-          initiated: stats.voice.initiated,
-          answered: stats.voice.answered,
-          failed: stats.voice.failed,
-          answerRate: stats.voice.initiated > 0 ? ((stats.voice.answered / stats.voice.initiated) * 100).toFixed(2) : "0",
-          completionRate: stats.voice.initiated > 0 ? ((stats.voice.completed / stats.voice.initiated) * 100).toFixed(2) : "0",
-          avgDuration: stats.voice.durationSeconds && stats.voice.answered > 0
-            ? Math.round(stats.voice.durationSeconds / stats.voice.answered)
+        sms: {
+          ...stats.sms,
+          deliveryRate: stats.sms?.sent
+            ? (stats.sms.delivered / stats.sms.sent) * 100
             : 0,
-        } : null,
-        whatsapp: stats.whatsapp ? {
-          sent: stats.whatsapp.sent,
-          delivered: stats.whatsapp.delivered,
-          read: stats.whatsapp.read,
-          failed: stats.whatsapp.failed,
-          deliveryRate: stats.whatsapp.sent > 0 ? ((stats.whatsapp.delivered / stats.whatsapp.sent) * 100).toFixed(2) : "0",
-          readRate: stats.whatsapp.delivered > 0 ? ((stats.whatsapp.read / stats.whatsapp.delivered) * 100).toFixed(2) : "0",
-          replyRate: stats.whatsapp.sent > 0 ? ((stats.whatsapp.replied / stats.whatsapp.sent) * 100).toFixed(2) : "0",
-          clickRate: stats.whatsapp.sent > 0 ? ((stats.whatsapp.clicked / stats.whatsapp.sent) * 100).toFixed(2) : "0",
-        } : null,
-        email: stats.email ? {
-          sent: stats.email.sent,
-          opened: stats.email.opened,
-          clicked: stats.email.clicked,
-          failed: stats.email.failed,
-          openRate: stats.email.sent > 0 ? ((stats.email.opened / stats.email.sent) * 100).toFixed(2) : "0",
-          clickRate: stats.email.sent > 0 ? ((stats.email.clicked / stats.email.sent) * 100).toFixed(2) : "0",
-          replyRate: stats.email.sent > 0 ? ((stats.email.replied / stats.email.sent) * 100).toFixed(2) : "0",
-          unsubscribeRate: stats.email.sent > 0 ? ((stats.email.unsubscribed / stats.email.sent) * 100).toFixed(2) : "0",
-        } : null,
+        },
+        voice: {
+          ...stats.voice,
+          answerRate: stats.voice?.initiated
+            ? (stats.voice.answered / stats.voice.initiated) * 100
+            : 0,
+        },
+        whatsapp: {
+          ...stats.whatsapp,
+          deliveryRate: stats.whatsapp?.sent
+            ? (stats.whatsapp.delivered / stats.whatsapp.sent) * 100
+            : 0,
+          readRate: stats.whatsapp?.delivered
+            ? (stats.whatsapp.read / stats.whatsapp.delivered) * 100
+            : 0,
+        },
+        email: {
+          ...stats.email,
+          openRate: stats.email?.sent
+            ? (stats.email.opened / stats.email.sent) * 100
+            : 0,
+          clickRate: stats.email?.sent
+            ? (stats.email.clicked / stats.email.sent) * 100
+            : 0,
+        },
       },
-      timeline: [], // TODO: Add timeline events
     };
-
-    return report;
   },
 
   async getUpcomingScheduled() {

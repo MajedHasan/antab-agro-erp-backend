@@ -7,6 +7,7 @@
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
     "build": "tsc",
     "start": "tsx src/server.ts",
+    "migrate:global-dose-index": "node src/modules/marketing-setup/solutionDose/migrate-global-dose-index.js",
     "test": "jest --runInBand"
   },
   "dependencies": {

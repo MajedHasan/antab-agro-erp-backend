@@ -155,17 +155,21 @@ export const campaignController = {
 
   async getReach(req: Request, res: Response, next: NextFunction) {
     try {
-      const { cropIds, pestTypeIds, solutionIds, doseIds, dateFrom, dateTo, smsStatus } = req.query;
-      const filters: any = {};
-      if (cropIds) filters.cropIds = Array.isArray(cropIds) ? cropIds : [cropIds];
-      if (pestTypeIds) filters.pestTypeIds = Array.isArray(pestTypeIds) ? pestTypeIds : [pestTypeIds];
-      if (solutionIds) filters.solutionIds = Array.isArray(solutionIds) ? solutionIds : [solutionIds];
-      if (doseIds) filters.doseIds = Array.isArray(doseIds) ? doseIds : [doseIds];
-      if (dateFrom) filters.dateFrom = dateFrom;
-      if (dateTo) filters.dateTo = dateTo;
-      if (smsStatus) filters.smsStatus = Array.isArray(smsStatus) ? smsStatus : [smsStatus];
+      const input = { ...req.query, ...req.body };
+      const filters = input.filters || input.targetFilters || input;
+      const audienceSegments = Array.isArray(input.audienceSegments)
+        ? input.audienceSegments
+        : [];
+      const targetFarmerIds = Array.isArray(input.targetFarmerIds)
+        ? input.targetFarmerIds
+        : [];
 
-      const reach = await campaignService.calculateEstimatedReach(filters);
+      const reach = await campaignService.calculateEstimatedReach(
+        filters,
+        audienceSegments,
+        input.targetType,
+        targetFarmerIds,
+      );
       res.json({ success: true, data: { estimatedReach: reach } });
     } catch (error) {
       next(error);
