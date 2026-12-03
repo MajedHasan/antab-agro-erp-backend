@@ -39,6 +39,7 @@ const relatedAccountSchema = new Schema(
     ],
     // ── balances ──
     snapshotBalance: { type: Number, default: 0 },
+    comparativeBalance: { type: Number, default: 0 },
     // optional current balance comes from live ledger, not stored
   },
   { _id: false },
@@ -118,7 +119,18 @@ const financialNoteSchema = new Schema(
       lineItem: { type: String },
       // optional exact account code that ties to the face line
       accountCode: { type: String },
+      reportType: {
+        type: String,
+        enum: ["FINANCIAL_POSITION", "PROFIT_LOSS", "CHANGES_IN_EQUITY"],
+      },
+      lineCode: { type: String, trim: true },
     },
+
+    periodStart: { type: Date },
+    periodEnd: { type: Date },
+    comparativePeriodStart: { type: Date },
+    comparativePeriodEnd: { type: Date },
+    annexureTitle: { type: String, trim: true },
 
     // ── linked accounts (hierarchy-aware, rolled up) ──
     relatedAccounts: { type: [relatedAccountSchema], default: [] },
@@ -154,6 +166,7 @@ const financialNoteSchema = new Schema(
 
 financialNoteSchema.index({ year: 1, statement: 1, displayOrder: 1 });
 financialNoteSchema.index({ year: 1, statement: 1, noteNo: 1 });
+financialNoteSchema.index({ periodStart: 1, periodEnd: 1 });
 financialNoteSchema.index({ deletedAt: 1 });
 
 export const FinancialNote = model("FinancialNote", financialNoteSchema);

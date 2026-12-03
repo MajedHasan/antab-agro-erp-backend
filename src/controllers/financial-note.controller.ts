@@ -3,6 +3,7 @@ import { Request, Response, NextFunction } from "express";
 import { financialNoteService } from "../services/financial-note.service";
 import { createCrudController } from "./crud.controller";
 import { Account } from "../models/account.model";
+import { parseReportDate } from "../services/financial-report.service";
 
 const base = createCrudController(financialNoteService);
 
@@ -87,15 +88,23 @@ export const financialNoteController = {
   previewRollup: async (req: Request, res: Response, next: NextFunction) => {
     try {
       const ids: string[] = Array.isArray(req.body?.accountIds) ? req.body.accountIds : [];
-      // the service already has this logic; expose a light version
-      const svc: any = financialNoteService as any;
-      // we're reusing resolveAccountsWithRollup indirectly by creating a throwaway preview
-      // simplest: call create-like resolution via a new helper
-      // (implemented in service — see resolveAccountsWithRollup export below)
-      const data = await (financialNoteService as any).previewRollup?.(ids);
-      if (!data) {
-        return res.status(400).json({ success: false, message: "Preview not available" });
-      }
+      const periodStart = parseReportDate(req.body?.periodStart);
+      const periodEnd = parseReportDate(req.body?.periodEnd, true);
+      const comparativePeriodStart = parseReportDate(
+        req.body?.comparativePeriodStart,
+      );
+      const comparativePeriodEnd = parseReportDate(
+        req.body?.comparativePeriodEnd,
+        true,
+      );
+      const data = await financialNoteService.previewRollup(
+        ids,
+        periodStart,
+        periodEnd,
+        comparativePeriodStart,
+        comparativePeriodEnd,
+        req.body?.reportType,
+      );
       res.json({ success: true, data });
     } catch (err) { next(err); }
   },

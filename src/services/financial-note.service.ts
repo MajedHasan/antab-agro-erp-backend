@@ -31,6 +31,37 @@ type RawAccount = {
   closingBalance?: number;
 };
 
+function parseNoteDate(value: unknown, endOfDate = false) {
+  if (!value) return undefined;
+  const text = String(value);
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  const date = dateOnly
+    ? new Date(
+        Date.UTC(
+          Number(dateOnly[1]),
+          Number(dateOnly[2]) - 1,
+          Number(dateOnly[3]),
+          endOfDate ? 23 : 0,
+          endOfDate ? 59 : 0,
+          endOfDate ? 59 : 0,
+          endOfDate ? 999 : 0,
+        ),
+      )
+    : new Date(text);
+  if (Number.isNaN(date.getTime())) throw new Error(`Invalid date: ${text}`);
+  if (endOfDate && !dateOnly) date.setUTCHours(23, 59, 59, 999);
+  return date;
+}
+
+function getNotePeriod(note: { year: number; periodStart?: Date; periodEnd?: Date }) {
+  return {
+    periodStart:
+      note.periodStart || new Date(Date.UTC(note.year, 0, 1, 0, 0, 0, 0)),
+    periodEnd:
+      note.periodEnd || new Date(Date.UTC(note.year, 11, 31, 23, 59, 59, 999)),
+  };
+}
+
 async function loadAllAccounts(): Promise<RawAccount[]> {
   return Account.find({ deletedAt: { $exists: false } })
     .select("_id code name parent balance openingBalance closingBalance")
@@ -74,15 +105,11 @@ function computeRollupBalance(
 ): number {
   const self = accountsById.get(accountId);
   if (!self) return 0;
-  const own =
-    liveBalances.get(accountId) ??
-    Number(self.closingBalance ?? self.balance ?? 0);
+  const own = liveBalances.get(accountId) ?? 0;
   const descendants = collectDescendants(accountId, childrenMap, accountsById);
   let total = own;
   for (const d of descendants) {
-    const b =
-      liveBalances.get(String(d._id)) ??
-      Number(d.closingBalance ?? d.balance ?? 0);
+    const b = liveBalances.get(String(d._id)) ?? 0;
     total += b;
   }
   return Math.round(total * 100) / 100;
@@ -99,6 +126,11 @@ function computeRollupBalance(
  */
 async function resolveAccountsWithRollup(
   selectedIds: string[],
+  periodStart?: Date,
+  periodEnd?: Date,
+  comparativePeriodStart?: Date,
+  comparativePeriodEnd?: Date,
+  reportType?: string,
 ): Promise<
   Array<{
     account: Types.ObjectId;
@@ -110,8 +142,10 @@ async function resolveAccountsWithRollup(
       code: string;
       name: string;
       snapshotBalance: number;
+      comparativeBalance: number;
     }>;
     snapshotBalance: number;
+    comparativeBalance: number;
   }>
 > {
   const cleanIds = Array.from(
@@ -124,15 +158,39 @@ async function resolveAccountsWithRollup(
   const childrenMap = buildChildrenMap(allAccounts);
 
   // pull live closing balances from the ledger
-  let liveBalances = new Map<string, number>();
-  try {
-    const now = new Date();
-    const balanceMap = await getBalancesForPeriod(new Date(0), now);
-    for (const [id, v] of balanceMap.entries()) {
-      liveBalances.set(String(id), Number((v as any)?.closing ?? 0));
-    }
-  } catch {
-    liveBalances = new Map();
+  const [balanceMap, comparativeBalanceMap] = await Promise.all([
+    periodEnd
+      ? getBalancesForPeriod(
+          reportType === "PROFIT_LOSS" ? periodStart : new Date(0),
+          periodEnd,
+        )
+      : Promise.resolve(new Map()),
+    comparativePeriodEnd
+      ? getBalancesForPeriod(
+          reportType === "PROFIT_LOSS"
+            ? comparativePeriodStart
+            : new Date(0),
+          comparativePeriodEnd,
+        )
+      : Promise.resolve(new Map()),
+  ]);
+  const liveBalances = new Map<string, number>();
+  const comparativeBalances = new Map<string, number>();
+  for (const [id, balance] of balanceMap.entries()) {
+    const snapshot =
+      reportType === "PROFIT_LOSS"
+        ? Number((balance as any)?.periodDr || 0) -
+          Number((balance as any)?.periodCr || 0)
+        : Number((balance as any)?.closing ?? 0);
+    liveBalances.set(String(id), snapshot);
+  }
+  for (const [id, balance] of comparativeBalanceMap.entries()) {
+    const snapshot =
+      reportType === "PROFIT_LOSS"
+        ? Number((balance as any)?.periodDr || 0) -
+          Number((balance as any)?.periodCr || 0)
+        : Number((balance as any)?.closing ?? 0);
+    comparativeBalances.set(String(id), snapshot);
   }
 
   // Step 1 — drop IDs that are descendants of another selected ID
@@ -154,6 +212,7 @@ async function resolveAccountsWithRollup(
         isParentRollup: false,
         rolledUpLeaves: [],
         snapshotBalance: 0,
+        comparativeBalance: 0,
       };
     }
 
@@ -164,8 +223,10 @@ async function resolveAccountsWithRollup(
       code: d.code,
       name: d.name,
       snapshotBalance: round2(
-        liveBalances.get(String(d._id)) ??
-          Number(d.closingBalance ?? d.balance ?? 0),
+        liveBalances.get(String(d._id)) ?? 0,
+      ),
+      comparativeBalance: round2(
+        comparativeBalances.get(String(d._id)) ?? 0,
       ),
     }));
 
@@ -180,6 +241,12 @@ async function resolveAccountsWithRollup(
         accountsById,
         childrenMap,
         liveBalances,
+      ),
+      comparativeBalance: computeRollupBalance(
+        id,
+        accountsById,
+        childrenMap,
+        comparativeBalances,
       ),
     };
   });
@@ -276,13 +343,34 @@ export const financialNoteService = {
     if (!payload.year) throw new Error("Year is required");
     if (!payload.statement) throw new Error("Statement is required");
 
+    const year = Number(payload.year);
+    const periodStart =
+      parseNoteDate(payload.periodStart) ||
+      new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0));
+    const periodEnd =
+      parseNoteDate(payload.periodEnd, true) ||
+      new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
+    const comparativePeriodEnd = parseNoteDate(
+      payload.comparativePeriodEnd,
+      true,
+    );
+    if (periodStart > periodEnd) {
+      throw new Error("Period start must be on or before period end");
+    }
+
     const displayOrder =
       payload.displayOrder ??
-      (await nextDisplayOrder(payload.year, payload.statement));
+      (await nextDisplayOrder(year, payload.statement));
 
-    // 🔑 THE FIX — resolve with rollup, not raw IDs
     const accountIds = parseIds(payload.relatedAccounts || []);
-    const resolvedAccounts = await resolveAccountsWithRollup(accountIds);
+    const resolvedAccounts = await resolveAccountsWithRollup(
+      accountIds,
+      periodStart,
+      periodEnd,
+      parseNoteDate(payload.comparativePeriodStart),
+      comparativePeriodEnd,
+      payload.statementRef?.reportType,
+    );
 
     const initialSections = Array.isArray(payload.sections)
       ? payload.sections
@@ -297,9 +385,15 @@ export const financialNoteService = {
       title: payload.title,
       statement: payload.statement,
       noteType: payload.noteType || "TABULAR",
-      year: Number(payload.year),
+      year,
       summary,
       statementRef: payload.statementRef || undefined,
+      periodStart,
+      periodEnd,
+      comparativePeriodStart:
+        parseNoteDate(payload.comparativePeriodStart) || undefined,
+      comparativePeriodEnd,
+      annexureTitle: payload.annexureTitle || undefined,
       relatedAccounts: resolvedAccounts,
       sections: initialSections,
       versions: [
@@ -318,19 +412,13 @@ export const financialNoteService = {
       parentNoteId: payload.parentNoteId || null,
     });
 
-    await renumberGroup(Number(payload.year), payload.statement);
+    await renumberGroup(year, payload.statement);
     return created;
   },
 
   async update(id: string, payload: any) {
     const existing = await FinancialNote.findById(id);
     if (!existing) throw new Error("Note not found");
-
-    if (!existing.isDraft && !payload.forceFinalised) {
-      throw new Error(
-        "Finalised notes are locked. Reopen first or pass forceFinalised: true.",
-      );
-    }
 
     const mutable = [
       "title",
@@ -341,9 +429,27 @@ export const financialNoteService = {
       "statementRef",
       "templateKey",
       "parentNoteId",
+      "periodStart",
+      "periodEnd",
+      "comparativePeriodStart",
+      "comparativePeriodEnd",
+      "annexureTitle",
     ] as const;
     for (const f of mutable) {
-      if (payload[f] !== undefined) (existing as any)[f] = payload[f];
+      if (payload[f] !== undefined) {
+        const dateField =
+          f === "periodStart" || f === "comparativePeriodStart";
+        const parsed = dateField
+          ? parseNoteDate(payload[f])
+          : f === "periodEnd" || f === "comparativePeriodEnd"
+            ? parseNoteDate(payload[f], true)
+            : payload[f];
+        (existing as any)[f] = parsed;
+      }
+    }
+    const period = getNotePeriod(existing);
+    if (period.periodStart > period.periodEnd) {
+      throw new Error("Period start must be on or before period end");
     }
 
     let newSections = existing.sections as any[];
@@ -353,30 +459,30 @@ export const financialNoteService = {
       existing.sections = newSections as any;
     }
 
-    // 🔑 re-resolve accounts with rollup if provided
-    if (payload.relatedAccounts !== undefined) {
-      const accountIds = parseIds(payload.relatedAccounts);
-      existing.relatedAccounts = (await resolveAccountsWithRollup(
-        accountIds,
-      )) as any;
-    }
+    const accountIds =
+      payload.relatedAccounts !== undefined
+        ? parseIds(payload.relatedAccounts)
+        : (existing.relatedAccounts || []).map((ra: any) => String(ra.account));
+    existing.relatedAccounts = (await resolveAccountsWithRollup(
+      accountIds,
+      period.periodStart,
+      period.periodEnd,
+      existing.comparativePeriodStart,
+      existing.comparativePeriodEnd,
+      existing.statementRef?.reportType,
+    )) as any;
 
     // push new version
     const nextVersionNo = (existing.versions[0]?.versionNo || 0) + 1;
-    const changedContent =
-      payload.content !== undefined && payload.content !== existing.versions[0]?.content;
-
-    if (changedContent || payload.sections !== undefined || payload.summary !== undefined) {
-      existing.versions.unshift({
-        versionNo: nextVersionNo,
-        content: payload.content ?? existing.versions[0]?.content ?? "",
-        sections: newSections,
-        summary: payload.summary ?? existing.versions[0]?.summary ?? "",
-        author: payload.author || "System",
-        createdAt: new Date(),
-        kind: "UPDATED",
-      } as any);
-    }
+    existing.versions.unshift({
+      versionNo: nextVersionNo,
+      content: payload.content ?? existing.versions[0]?.content ?? "",
+      sections: newSections,
+      summary: payload.summary ?? existing.versions[0]?.summary ?? "",
+      author: payload.author || "System",
+      createdAt: new Date(),
+      kind: "UPDATED",
+    } as any);
 
     await existing.save();
     return existing;
@@ -388,44 +494,66 @@ export const financialNoteService = {
 
     const related = ((note as any).relatedAccounts || []) as any[];
 
-    // re-resolve with rollup so live balances reflect current state
+    const period = getNotePeriod(note);
     const refreshed = await resolveAccountsWithRollup(
       related.map((ra) => String(ra.account)),
+      period.periodStart,
+      period.periodEnd,
+      note.comparativePeriodStart,
+      note.comparativePeriodEnd,
+      note.statementRef?.reportType,
     );
-
-    // merge currentBalance into each related row
-    let balanceMap = new Map<string, number>();
-    try {
-      const now = new Date();
-      const bm = await getBalancesForPeriod(new Date(0), now);
-      for (const [k, v] of bm.entries()) {
-        balanceMap.set(String(k), Number((v as any)?.closing ?? 0));
-      }
-    } catch {}
 
     const enriched = refreshed.map((r) => ({
       ...r,
-      currentBalance: r.snapshotBalance, // for now; refresh via ledger if needed
-      // also enrich leaves with currentBalance
+      currentBalance: r.snapshotBalance,
       rolledUpLeaves: r.rolledUpLeaves.map((leaf) => ({
         ...leaf,
-        currentBalance:
-          balanceMap.get(String(leaf.account)) ?? leaf.snapshotBalance,
+        currentBalance: leaf.snapshotBalance,
       })),
     }));
 
-    return { ...(note as any), relatedAccounts: enriched };
+    return {
+      ...(note as any),
+      ...period,
+      relatedAccounts: enriched,
+    };
+  },
+
+  async previewRollup(
+    accountIds: string[],
+    periodStart?: Date,
+    periodEnd?: Date,
+    comparativePeriodStart?: Date,
+    comparativePeriodEnd?: Date,
+    reportType?: string,
+  ) {
+    return resolveAccountsWithRollup(
+      parseIds(accountIds),
+      periodStart,
+      periodEnd,
+      comparativePeriodStart,
+      comparativePeriodEnd,
+      reportType,
+    );
   },
 
   async finalise(id: string, finalisedBy?: string) {
     const note = await FinancialNote.findById(id);
     if (!note) throw new Error("Note not found");
 
-    // Re-snapshot every linked account (fresh rollup)
+    const period = getNotePeriod(note);
     const accountIds = (note.relatedAccounts || []).map((ra: any) =>
       String(ra.account),
     );
-    note.relatedAccounts = (await resolveAccountsWithRollup(accountIds)) as any;
+    note.relatedAccounts = (await resolveAccountsWithRollup(
+      accountIds,
+      period.periodStart,
+      period.periodEnd,
+      note.comparativePeriodStart,
+      note.comparativePeriodEnd,
+      note.statementRef?.reportType,
+    )) as any;
 
     note.isDraft = false;
     note.finalisedAt = new Date();
@@ -507,7 +635,6 @@ export const financialNoteService = {
   async remove(id: string) {
     const note = await FinancialNote.findById(id);
     if (!note) throw new Error("Note not found");
-    if (!note.isDraft) throw new Error("Reopen before deleting");
 
     const { year, statement } = note;
     await base.remove(id, { hard: false });

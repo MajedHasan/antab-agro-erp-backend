@@ -1,36 +1,16 @@
-import { Account } from "../models/account.model";
-import { Voucher } from "../models/voucher.model";
-import { buildGroups } from "../utils/buildGroups";
-import { calculateBalances } from "../utils/calculateBalances";
-import { calculateTotals } from "../utils/calculateTotals";
+import { financialReportService } from "./financial-report.service";
 
 export const statementOfFinancialPositionService = {
   async generate({
     asOfDate,
-    year,
-    comparative,
+    comparativeDate,
   }: {
-    asOfDate: string;
-    year: number;
-    comparative: boolean;
+    asOfDate: Date;
+    comparativeDate?: Date;
   }) {
-    const asOf = new Date(asOfDate);
-
-    const currentBalances = await calculateBalances(asOf);
-    const priorBalances = comparative
-      ? await calculateBalances(new Date(`${year - 1}-12-31`))
-      : null;
-
-    const groups = buildGroups(currentBalances, priorBalances);
-
-    const totals = calculateTotals(groups);
-
-    return {
+    return financialReportService.generateFinancialPosition(
       asOfDate,
-      year,
-      comparative,
-      groups,
-      totals,
-    };
+      comparativeDate,
+    );
   },
 };

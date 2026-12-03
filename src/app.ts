@@ -82,6 +82,7 @@ import financialNotesRoutes from "./routes/financial-note.routes";
 import statementOfChangesInEquityRoutes from "./routes/statement-of-changes-in-equity.routes";
 import trialBalanceRoutes from "./routes/trial-balance.routes";
 import ledgerRoutes from "./routes/ledger.routes";
+import financialReportRoutes from "./routes/financial-report.routes";
 
 import dealerLedgerRoutes from "./modules/dealer/ledger/dealer-ledger.routes";
 
@@ -225,14 +226,16 @@ app.use("/api/voucher-accounts", voucherAccountRoutes);
 app.use("/api/journal-voucher-types", journalVoucherTypeRoutes);
 
 /* ===== REPORTS / FINANCIALS ===== */
-app.use("/api/reports/profit-loss", statementOfProfitLossRoutes);
+app.use("/api/reports/profit-loss", requireAuth, statementOfProfitLossRoutes);
 app.use(
   "/api/reports/statement-of-financial-position",
+  requireAuth,
   statementOfFinancialPositionRoutes,
 );
-app.use("/api/reports/financial-notes", financialNotesRoutes);
-app.use("/api/reports/changes-in-equity", statementOfChangesInEquityRoutes);
-app.use("/api/reports/trial-balance", trialBalanceRoutes);
+app.use("/api/reports/financial-notes", requireAuth, financialNotesRoutes);
+app.use("/api/reports/changes-in-equity", requireAuth, statementOfChangesInEquityRoutes);
+app.use("/api/reports/trial-balance", requireAuth, trialBalanceRoutes);
+app.use("/api/reports/financial", requireAuth, financialReportRoutes);
 
 app.use("/api/dealer-ledger", dealerLedgerRoutes);
 
@@ -243,7 +246,7 @@ app.use("/api/report", reportRoutes);
 app.use("/api/wip-reports", materialWipReportRoutes);
 
 /* ===== LEDGER ===== */
-app.use("/api/ledger", ledgerRoutes);
+app.use("/api/ledger", requireAuth, ledgerRoutes);
 
 /* ===== ACCESS / OTHERS ===== */
 app.use("/api/user-location-access", userLocationAccessRoutes);
