@@ -17,6 +17,16 @@ export interface ICampaignAudienceSegment {
   };
 }
 
+export interface ICampaignSenderSettings {
+  sms: { providerName: string; senderId: string; senderName: string };
+  whatsapp: { providerName: string; phoneNumber: string; businessName: string };
+  email: { providerName: string; fromName: string; fromEmail: string; replyTo: string };
+  voice: { providerName: string; callerId: string; displayName: string };
+  timezone: string;
+  quietHours: { enabled: boolean; start: string; end: string };
+  optOutMessage: string;
+}
+
 export interface IMessageSequence {
   _id: Types.ObjectId;
   order: number;
@@ -49,6 +59,7 @@ export interface ICampaign extends Document {
   audienceSegments: ICampaignAudienceSegment[];
   targetFarmerIds?: Types.ObjectId[]; // For CUSTOM_LIST
   estimatedReach: number;
+  senderSettings?: ICampaignSenderSettings;
 
   // Channels with message sequences
   channels: {
@@ -202,6 +213,36 @@ const CampaignSchema = new Schema<ICampaign>(
     ],
     targetFarmerIds: [{ type: Schema.Types.ObjectId, ref: "Prescription" }],
     estimatedReach: { type: Number, default: 0 },
+    senderSettings: {
+      sms: {
+        providerName: { type: String, trim: true, default: "" },
+        senderId: { type: String, trim: true, default: "" },
+        senderName: { type: String, trim: true, default: "" },
+      },
+      whatsapp: {
+        providerName: { type: String, trim: true, default: "" },
+        phoneNumber: { type: String, trim: true, default: "" },
+        businessName: { type: String, trim: true, default: "" },
+      },
+      email: {
+        providerName: { type: String, trim: true, default: "" },
+        fromName: { type: String, trim: true, default: "" },
+        fromEmail: { type: String, trim: true, lowercase: true, default: "" },
+        replyTo: { type: String, trim: true, lowercase: true, default: "" },
+      },
+      voice: {
+        providerName: { type: String, trim: true, default: "" },
+        callerId: { type: String, trim: true, default: "" },
+        displayName: { type: String, trim: true, default: "" },
+      },
+      timezone: { type: String, trim: true, default: "Asia/Dhaka" },
+      quietHours: {
+        enabled: { type: Boolean, default: false },
+        start: { type: String, default: "21:00" },
+        end: { type: String, default: "08:00" },
+      },
+      optOutMessage: { type: String, trim: true, default: "" },
+    },
 
     channels: {
       sms: ChannelSchema,

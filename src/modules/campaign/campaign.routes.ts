@@ -8,7 +8,11 @@ const router = Router();
    CUSTOM CAMPAIGN ROUTES
 ====================================================== */
 
+router.get("/settings", campaignController.getSettings);
+router.put("/settings", campaignController.updateSettings);
 router.post("/reach", campaignController.getReach);
+router.get("/:id/activity", campaignController.getActivity);
+router.post("/:id/activity", campaignController.recordActivity);
 router.get("/:id/stats", campaignController.getStats);
 router.get("/:id/report", campaignController.getReport);
 
@@ -36,6 +40,8 @@ router.post("/:id/complete", campaignController.complete);
 ====================================================== */
 
 const crudRouter = createCrudRouter(baseCampaignController);
+router.post("/", campaignController.create);
+router.put("/:id", campaignController.update);
 router.use("/", crudRouter);
 
 export default router;

@@ -1,5 +1,7 @@
 import { createCrudService } from "../../services/crud.service";
-import Campaign, { ICampaign, CampaignChannel, CampaignStatus, IMessageSequence } from "./campaign.model";
+import Campaign, { ICampaign, ICampaignSenderSettings, CampaignChannel, CampaignStatus, IMessageSequence } from "./campaign.model";
+import CampaignSettings from "./campaign-settings.model";
+import CampaignActivity, { ICampaignActivity } from "./campaign-activity.model";
 import Prescription from "../prescription/prescription.model";
 import mongoose, { Types } from "mongoose";
 
@@ -27,6 +29,25 @@ function getDefaultStats(): ICampaign["stats"] {
   };
 }
 
+export const defaultCampaignSettings: ICampaignSenderSettings = {
+  sms: { providerName: "", senderId: "", senderName: "" },
+  whatsapp: { providerName: "", phoneNumber: "", businessName: "" },
+  email: { providerName: "", fromName: "", fromEmail: "", replyTo: "" },
+  voice: { providerName: "", callerId: "", displayName: "" },
+  timezone: "Asia/Dhaka",
+  quietHours: { enabled: false, start: "21:00", end: "08:00" },
+  optOutMessage: "",
+};
+
+type CampaignSettingsRecord = ICampaignSenderSettings & {
+  _id: unknown;
+  scope: string;
+  updatedBy?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  __v?: number;
+};
+
 function buildPrescriptionFilter(filters: any = {}) {
   const and: any[] = [];
   const idFilters = {
@@ -35,36 +56,22 @@ function buildPrescriptionFilter(filters: any = {}) {
     solutionIds: filters.solutionIds || [],
     doseIds: filters.doseIds || [],
   };
-  const hasIdFilters = Object.values(idFilters).some((ids: any) => ids.length > 0);
+  const hierarchyPaths = [
+    { ids: idFilters.cropIds, legacy: "cropId", nested: "crops.cropId" },
+    { ids: idFilters.pestTypeIds, legacy: "pestTypeId", nested: "crops.pests.pestTypeId" },
+    { ids: idFilters.solutionIds, legacy: "solutionId", nested: "crops.pests.solutions.solutionId" },
+    { ids: idFilters.doseIds, legacy: "doseId", nested: "crops.pests.solutions.doses.doseId" },
+  ];
 
-  if (hasIdFilters) {
-    const flatFilter: Record<string, unknown> = {};
-    if (idFilters.cropIds.length) flatFilter.cropId = { $in: idFilters.cropIds };
-    if (idFilters.pestTypeIds.length) flatFilter.pestTypeId = { $in: idFilters.pestTypeIds };
-    if (idFilters.solutionIds.length) flatFilter.solutionId = { $in: idFilters.solutionIds };
-    if (idFilters.doseIds.length) flatFilter.doseId = { $in: idFilters.doseIds };
-
-    const solutionMatch: Record<string, unknown> = {};
-    if (idFilters.solutionIds.length) solutionMatch.solutionId = { $in: idFilters.solutionIds };
-    if (idFilters.doseIds.length) {
-      solutionMatch.doses = { $elemMatch: { doseId: { $in: idFilters.doseIds } } };
+  for (const { ids, legacy, nested } of hierarchyPaths) {
+    if (ids.length) {
+      and.push({
+        $or: [
+          { [legacy]: { $in: ids } },
+          { [nested]: { $in: ids } },
+        ],
+      });
     }
-
-    const pestMatch: Record<string, unknown> = {};
-    if (idFilters.pestTypeIds.length) pestMatch.pestTypeId = { $in: idFilters.pestTypeIds };
-    if (Object.keys(solutionMatch).length) {
-      pestMatch.solutions = { $elemMatch: solutionMatch };
-    }
-
-    const cropMatch: Record<string, unknown> = {};
-    if (idFilters.cropIds.length) cropMatch.cropId = { $in: idFilters.cropIds };
-    if (Object.keys(pestMatch).length) {
-      cropMatch.pests = { $elemMatch: pestMatch };
-    }
-
-    and.push({
-      $or: [flatFilter, { crops: { $elemMatch: cropMatch } }],
-    });
   }
 
   const createdAt: Record<string, Date> = {};
@@ -169,6 +176,38 @@ export const campaignService = {
 
   calculateEstimatedReach,
 
+  async getCampaignSettings() {
+    const settings = await CampaignSettings.findOne({ scope: "default" })
+      .lean<CampaignSettingsRecord | null>();
+    if (!settings || Array.isArray(settings)) return defaultCampaignSettings;
+    const { _id, scope, updatedBy, createdAt, updatedAt, __v, ...senderSettings } = settings;
+    return senderSettings as ICampaignSenderSettings;
+  },
+
+  async updateCampaignSettings(
+    payload: Partial<ICampaignSenderSettings>,
+    updatedBy: string,
+  ) {
+    const current = await this.getCampaignSettings();
+    const settings = {
+      sms: { ...current.sms, ...payload.sms },
+      whatsapp: { ...current.whatsapp, ...payload.whatsapp },
+      email: { ...current.email, ...payload.email },
+      voice: { ...current.voice, ...payload.voice },
+      timezone: payload.timezone ?? current.timezone,
+      quietHours: { ...current.quietHours, ...payload.quietHours },
+      optOutMessage: payload.optOutMessage ?? current.optOutMessage,
+    };
+    const saved = await CampaignSettings.findOneAndUpdate(
+      { scope: "default" },
+      { $set: { ...settings, updatedBy } },
+      { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true },
+    ).lean<CampaignSettingsRecord | null>();
+    if (!saved || Array.isArray(saved)) throw new Error("Campaign settings could not be saved");
+    const { _id, scope, updatedBy: _updatedBy, createdAt, updatedAt, __v, ...senderSettings } = saved;
+    return senderSettings as ICampaignSenderSettings;
+  },
+
   async createWithReach(payload: Partial<ICampaign>, createdBy: string) {
     const targetFilters =
       payload.targetFilters || payload.audienceSegments?.[0]?.filters || {};
@@ -182,6 +221,7 @@ export const campaignService = {
       ...payload,
       targetFilters,
       channels: normalizeChannels(payload),
+      senderSettings: await this.getCampaignSettings(),
       estimatedReach,
       createdBy,
       status: payload.triggerType === "SCHEDULED" ? "SCHEDULED" : "DRAFT",
@@ -378,26 +418,58 @@ export const campaignService = {
     if (!campaign || Array.isArray(campaign)) return null;
 
     const stats = campaign.stats || getDefaultStats();
+    const activityGroups = await CampaignActivity.aggregate<{
+      _id: { channel: CampaignChannel; eventType: string };
+      count: number;
+    }>([
+      { $match: { campaignId: campaign._id } },
+      { $group: { _id: { channel: "$channel", eventType: "$eventType" }, count: { $sum: 1 } } },
+    ]);
+    const activityByChannel = {
+      SMS: {} as Record<string, number>,
+      VOICE: {} as Record<string, number>,
+      WHATSAPP: {} as Record<string, number>,
+      EMAIL: {} as Record<string, number>,
+    };
+    const activityTotals: Record<string, number> = {};
+    for (const group of activityGroups) {
+      activityByChannel[group._id.channel][group._id.eventType] = group.count;
+      activityTotals[group._id.eventType] =
+        (activityTotals[group._id.eventType] || 0) + group.count;
+    }
+    const recentActivity = await CampaignActivity.find({ campaignId: campaign._id })
+      .sort({ occurredAt: -1 })
+      .limit(100)
+      .lean();
     return {
       campaign,
       summary: {
         totalTargets: campaign.estimatedReach || stats.totalTargets || 0,
+        totalActivities: Object.values(activityTotals).reduce((sum, count) => sum + count, 0),
+        interested: activityTotals.INTERESTED || 0,
+        notInterested: activityTotals.NOT_INTERESTED || 0,
+        neutral: activityTotals.NEUTRAL || 0,
+        replies: activityTotals.REPLIED || 0,
+        autoReplies: activityTotals.AUTO_REPLY || 0,
       },
       channels: {
         sms: {
           ...stats.sms,
+          activity: activityByChannel.SMS,
           deliveryRate: stats.sms?.sent
             ? (stats.sms.delivered / stats.sms.sent) * 100
             : 0,
         },
         voice: {
           ...stats.voice,
+          activity: activityByChannel.VOICE,
           answerRate: stats.voice?.initiated
             ? (stats.voice.answered / stats.voice.initiated) * 100
             : 0,
         },
         whatsapp: {
           ...stats.whatsapp,
+          activity: activityByChannel.WHATSAPP,
           deliveryRate: stats.whatsapp?.sent
             ? (stats.whatsapp.delivered / stats.whatsapp.sent) * 100
             : 0,
@@ -407,6 +479,7 @@ export const campaignService = {
         },
         email: {
           ...stats.email,
+          activity: activityByChannel.EMAIL,
           openRate: stats.email?.sent
             ? (stats.email.opened / stats.email.sent) * 100
             : 0,
@@ -415,7 +488,43 @@ export const campaignService = {
             : 0,
         },
       },
+      activityTotals,
+      recentActivity,
     };
+  },
+
+  async listCampaignActivity(campaignId: string, limit = 100) {
+    return CampaignActivity.find({ campaignId })
+      .sort({ occurredAt: -1 })
+      .limit(Math.min(Math.max(limit, 1), 250))
+      .lean();
+  },
+
+  async recordCampaignActivity(
+    campaignId: string,
+    payload: Omit<Partial<ICampaignActivity>, "campaignId" | "createdBy">,
+    createdBy: string,
+  ) {
+    const campaignExists = await Campaign.exists({ _id: campaignId });
+    if (!campaignExists) return null;
+
+    if (payload.externalEventId) {
+      const existing = await CampaignActivity.findOne({
+        campaignId,
+        externalEventId: payload.externalEventId,
+      }).lean();
+      if (existing) return existing;
+    }
+
+    return CampaignActivity.create({
+      ...payload,
+      campaignId,
+      farmerMobile: String(payload.farmerMobile || "").trim(),
+      channel: payload.channel,
+      eventType: payload.eventType,
+      occurredAt: payload.occurredAt || new Date(),
+      createdBy,
+    });
   },
 
   async getUpcomingScheduled() {

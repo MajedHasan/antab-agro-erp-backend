@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { createCrudController } from "../../controllers/crud.controller";
 import { campaignService } from "./campaign.service";
+import { CAMPAIGN_ACTIVITY_TYPES } from "./campaign-activity.model";
 
 export const baseCampaignController = createCrudController(campaignService, {
   defaultPopulate: [{ path: "createdBy", select: "name mobileNo role" }],
@@ -12,6 +13,29 @@ function getUser(req: Request): any {
 
 export const campaignController = {
   ...baseCampaignController,
+
+  async getSettings(req: Request, res: Response, next: NextFunction) {
+    try {
+      const data = await campaignService.getCampaignSettings();
+      res.json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async updateSettings(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = getUser(req);
+      if (!user?.userId) {
+        return res.status(401).json({ success: false, message: "Unauthorized" });
+      }
+
+      const data = await campaignService.updateCampaignSettings(req.body, user.userId);
+      res.json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  },
 
   async create(req: Request, res: Response, next: NextFunction) {
     try {
@@ -172,6 +196,76 @@ export const campaignController = {
       );
       res.json({ success: true, data: { estimatedReach: reach } });
     } catch (error) {
+      next(error);
+    }
+  },
+
+  async getActivity(req: Request, res: Response, next: NextFunction) {
+    try {
+      const limit = Number.parseInt(String(req.query.limit || "100"), 10);
+      const data = await campaignService.listCampaignActivity(
+        req.params.id,
+        Number.isFinite(limit) ? limit : 100,
+      );
+      res.json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async recordActivity(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = getUser(req);
+      if (!user?.userId) {
+        return res.status(401).json({ success: false, message: "Unauthorized" });
+      }
+
+      const { farmerMobile, farmerName, channel, eventType, occurredAt, metadata } = req.body;
+      const normalizedChannel = String(channel || "").toUpperCase();
+      const normalizedMobile = String(farmerMobile || "").trim();
+      const validChannels = ["SMS", "VOICE", "WHATSAPP", "EMAIL"];
+
+      if (!normalizedMobile || !/^\+?[0-9\s()-]{7,20}$/.test(normalizedMobile)) {
+        return res.status(400).json({ success: false, message: "A valid farmer mobile number is required" });
+      }
+      if (!validChannels.includes(normalizedChannel)) {
+        return res.status(400).json({ success: false, message: "A valid channel is required" });
+      }
+      if (!CAMPAIGN_ACTIVITY_TYPES.includes(eventType)) {
+        return res.status(400).json({ success: false, message: "A valid activity type is required" });
+      }
+      if (occurredAt && Number.isNaN(new Date(occurredAt).getTime())) {
+        return res.status(400).json({ success: false, message: "Activity date is invalid" });
+      }
+      if (metadata && JSON.stringify(metadata).length > 8192) {
+        return res.status(400).json({ success: false, message: "Activity metadata is too large" });
+      }
+
+      const data = await campaignService.recordCampaignActivity(
+        req.params.id,
+        {
+          farmerName: String(farmerName || "").trim(),
+          farmerMobile: normalizedMobile,
+          channel: normalizedChannel as "SMS" | "VOICE" | "WHATSAPP" | "EMAIL",
+          eventType,
+          details: String(req.body.details || "").trim(),
+          linkUrl: String(req.body.linkUrl || "").trim(),
+          externalEventId: req.body.externalEventId
+            ? String(req.body.externalEventId).trim()
+            : undefined,
+          occurredAt: occurredAt ? new Date(occurredAt) : undefined,
+          metadata,
+        },
+        user.userId,
+      );
+      if (!data) {
+        return res.status(404).json({ success: false, message: "Campaign not found" });
+      }
+      res.status(201).json({ success: true, data });
+    } catch (error: any) {
+      if (error?.code === 11000) {
+        return res.status(409).json({ success: false, message: "This provider event was already recorded" });
+      }
       next(error);
     }
   },
