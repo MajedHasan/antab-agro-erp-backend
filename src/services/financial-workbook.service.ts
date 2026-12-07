@@ -32,13 +32,29 @@ type EvaluationContext = {
   accounts?: AccountRow[];
   sourceDocuments: Map<string, any>;
   balances: Map<string, Promise<Map<string, any>>>;
-  evaluated: Map<string, { rows: any[]; values: Map<string, number> }>;
+  evaluated: Map<string, { rows: any[]; values: Map<string, number | null> }>;
 };
 
 const round2 = (value: number) =>
   Math.round((value + Number.EPSILON) * 100) / 100;
 
+function calculationOperation(row: any, fallback: unknown = "add"): "add" | "less" {
+  if (row?.operation === "less") return "less";
+  if (row?.operation === "add") return "add";
+  if (
+    row?.operation === "custom" &&
+    /^less\b/i.test(String(row.customPrefix || "").trim())
+  ) {
+    return "less";
+  }
+  return fallback === "less" ? "less" : "add";
+}
+
 function parseDate(value: unknown, endOfDate = false): Date {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) throw new Error("Enter a valid date");
+    return new Date(value.getTime());
+  }
   const text = String(value || "");
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
   const date = match
@@ -109,6 +125,7 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
   const columnIds = new Set(columns.map((column) => column.columnId));
   const periodIds = new Set(periods.map((period) => period.periodId));
   const previousRows = new Set<string>();
+  const rowsById = new Map(input.map((row: any) => [String(row?.rowId || ""), row]));
 
   return input.map((raw: any, index) => {
     const rowId = String(raw?.rowId || "").trim();
@@ -163,7 +180,16 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
           ? cell.formulaTerms.map((term: any) => ({
               rowId: String(term.rowId || ""),
               columnId: String(term.columnId || column.columnId),
-              operation: term.operation === "less" ? "less" : "add",
+              operation:
+                String(term.rowId || "") === rowId || term.overrideOperation === true
+                  ? term.operation === "less"
+                    ? "less"
+                    : "add"
+                  : calculationOperation(
+                      rowsById.get(String(term.rowId || "")),
+                      term.operation,
+                    ),
+              overrideOperation: term.overrideOperation === true,
             }))
           : [];
       if (sourceType === "formula" && !formulaTerms.length) {
@@ -199,6 +225,40 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
       if (manualValuesByPeriod.size !== manualValues.length) {
         throw new Error(`Manual amounts must have one value per period in "${label}"`);
       }
+      if (cell.adjustments !== undefined && !Array.isArray(cell.adjustments)) {
+        throw new Error(`Adjustments for "${label}" must be a list`);
+      }
+      const adjustments = (kind === "heading" ? [] : cell.adjustments || []).map((adjustment: any) => {
+        const periodId = String(adjustment.periodId || "");
+        const operation = adjustment.operation;
+        const adjustmentType = adjustment.sourceType;
+        if (sourceType === "blank" || (periodId && !periodIds.has(periodId))) {
+          throw new Error(`Choose a valid period and amount for adjustments in "${label}"`);
+        }
+        if (!["add", "less"].includes(operation) || !["account", "workbook"].includes(adjustmentType)) {
+          throw new Error(`Choose Add or Less and an adjustment source in "${label}"`);
+        }
+        const ids = adjustmentType === "account" && Array.isArray(adjustment.accountIds)
+          ? adjustment.accountIds.map((id: unknown) => String(id))
+          : [];
+        if (adjustmentType === "account" && (!ids.length || ids.some((id: string) => !Types.ObjectId.isValid(id)))) {
+          throw new Error(`Choose valid account heads for an adjustment in "${label}"`);
+        }
+        const workbookId = adjustmentType === "workbook" ? String(adjustment.sourceWorkbookId || "") : "";
+        const sourceRowId = adjustmentType === "workbook" ? String(adjustment.sourceRowId || "") : "";
+        const sourceColumnId = adjustmentType === "workbook" ? String(adjustment.sourceColumnId || "") : "";
+        if (adjustmentType === "workbook" && (!Types.ObjectId.isValid(workbookId) || !sourceRowId || !sourceColumnId)) {
+          throw new Error(`Choose a note or annexure amount for an adjustment in "${label}"`);
+        }
+        if (adjustmentType === "account" && !["opening", "movement", "closing"].includes(adjustment.basis)) {
+          throw new Error(`Choose an account balance for an adjustment in "${label}"`);
+        }
+        return {
+          periodId, operation, sourceType: adjustmentType, accountIds: ids,
+          basis: adjustmentType === "account" ? adjustment.basis : "movement",
+          sourceWorkbookId: workbookId, sourceRowId, sourceColumnId,
+        };
+      });
       return {
         columnId: column.columnId,
         sourceType,
@@ -216,6 +276,7 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
               }))
             : [],
         reverseSign: cell.reverseSign === true,
+        adjustments,
       };
     });
     const operation = ["add", "less", "custom"].includes(raw.operation)
@@ -255,22 +316,24 @@ async function validateSources(
   rows: any[],
   currentId?: string,
 ) {
+  const cells = rows.flatMap((row) =>
+    row.cells.flatMap((cell: any) => [
+      { source: cell, label: row.label, adjustment: false },
+      ...(cell.adjustments || []).map((source: any) => ({
+        source, label: row.label, adjustment: true,
+      })),
+    ]),
+  );
   const sourceIds = [
     ...new Set(
-      rows.flatMap((row) =>
-        row.cells
-          .filter((cell: any) => cell.sourceType === "workbook")
-          .map((cell: any) => cell.sourceWorkbookId),
-      ),
+      cells.filter((item) => item.source.sourceType === "workbook")
+        .map((item) => item.source.sourceWorkbookId),
     ),
   ];
   const accountIds = [
     ...new Set(
-      rows.flatMap((row) =>
-        row.cells
-          .filter((cell: any) => cell.sourceType === "account")
-          .flatMap((cell: any) => cell.accountIds),
-      ),
+      cells.filter((item) => item.source.sourceType === "account")
+        .flatMap((item) => item.source.accountIds),
     ),
   ];
   if (accountIds.length) {
@@ -288,10 +351,13 @@ async function validateSources(
   }
   const sources = await FinancialWorkbook.find({ _id: { $in: sourceIds } }).lean();
   const byId = new Map(sources.map((source) => [String(source._id), source]));
-  for (const id of sourceIds) {
-    const source = byId.get(id);
+  for (const item of cells.filter((entry) => entry.source.sourceType === "workbook")) {
+    const cell = item.source;
+    const source = byId.get(cell.sourceWorkbookId);
     const allowed =
-      workbookType === "NOTE"
+      item.adjustment
+        ? source?.workbookType === "NOTE" || source?.workbookType === "ANNEXURE"
+        : workbookType === "NOTE"
         ? source?.workbookType === "ANNEXURE"
         : workbookType === "REPORT"
           ? source?.workbookType === "ANNEXURE" || source?.workbookType === "NOTE"
@@ -299,18 +365,36 @@ async function validateSources(
     if (!source || !allowed) {
       throw new Error("Choose an existing annexure or note as the source");
     }
-  }
-  for (const row of rows) {
-    for (const cell of row.cells) {
-      if (cell.sourceType !== "workbook") continue;
-      const source = byId.get(cell.sourceWorkbookId);
-      if (
-        !source?.rows?.some((sourceRow: any) => sourceRow.rowId === cell.sourceRowId) ||
-        !source.columns?.some((column: any) => column.columnId === cell.sourceColumnId)
-      ) {
-        throw new Error(`The selected source line for "${row.label}" no longer exists`);
+      const sourceRow = source?.rows?.find((item: any) => item.rowId === cell.sourceRowId);
+      if (!sourceRow || !source?.columns?.some((column: any) => column.columnId === cell.sourceColumnId)) {
+        throw new Error(`The selected source line for "${item.label}" no longer exists`);
       }
-    }
+      const sourceCell = sourceRow.cells?.find(
+        (item: any) => item.columnId === cell.sourceColumnId,
+      );
+      if (sourceRow.kind === "heading" || !sourceCell || sourceCell.sourceType === "blank") {
+        throw new Error(`Choose a line with an amount in the linked worksheet for "${item.label}"`);
+      }
+  }
+  if (currentId) {
+    const checked = new Set<string>();
+    const checkDependencies = async (id: string, stack: Set<string>): Promise<void> => {
+      if (id === currentId || stack.has(id)) throw new Error("This worksheet would create a circular source reference");
+      if (checked.has(id)) return;
+      const source = byId.get(id) || await FinancialWorkbook.findById(id).lean();
+      if (!source) throw new Error("A linked note or annexure no longer exists");
+      const next = new Set(stack).add(id);
+      for (const row of source.rows || []) {
+        for (const cell of (row as any).cells || []) {
+          const references = [cell, ...(cell.adjustments || [])];
+          for (const reference of references) {
+            if (reference.sourceType === "workbook") await checkDependencies(reference.sourceWorkbookId, next);
+          }
+        }
+      }
+      checked.add(id);
+    };
+    for (const id of sourceIds) await checkDependencies(id, new Set());
   }
 }
 
@@ -379,12 +463,7 @@ function normalizedAmount(accountType: string, amount: number) {
     : -amount;
 }
 
-function accountAmount(
-  account: AccountRow,
-  balance: any,
-  basis: string,
-  reverseSign = false,
-) {
+function accountAmount(account: AccountRow, balance: any, basis: string, reverseSign = false) {
   const rawAmount =
     basis === "opening"
       ? Number(balance?.opening || 0)
@@ -486,13 +565,13 @@ async function evaluateWorkbook(
   periods: Period[],
   context: EvaluationContext,
   stack: Set<string>,
-): Promise<{ rows: any[]; values: Map<string, number> }> {
+): Promise<{ rows: any[]; values: Map<string, number | null> }> {
   const workbookId = String(workbook._id || "preview");
   if (stack.has(workbookId)) {
     throw new Error("This workbook contains a circular source reference");
   }
   const periodKey = periods
-    .map((period) => `${period.start.toISOString()}|${period.end.toISOString()}`)
+    .map((period) => `${period.periodId}|${period.start.toISOString()}|${period.end.toISOString()}`)
     .join(";");
   const evaluationKey = `${workbookId}|${periodKey}`;
   const cachedEvaluation = context.evaluated.get(evaluationKey);
@@ -505,16 +584,39 @@ async function evaluateWorkbook(
   ]);
   const accountById = new Map(accounts.map((account) => [account._id, account]));
   const columns: Column[] = workbook.columns || [];
-  const values = new Map<string, number>();
+  const values = new Map<string, number | null>();
   const valueKey = (rowId: string, columnId: string, periodId: string) =>
     `${rowId}::${columnId}::${periodId}`;
   const evaluatedRows = [];
+  const accountTotal = (source: any, balances: Map<string, any>, label: string) => {
+    let total = 0;
+    for (const id of getAccountIds(source.accountIds || [], accounts)) {
+      const account = accountById.get(id);
+      if (!account) throw new Error(`An account head in "${label}" is no longer available`);
+      const balance = balances.get(id);
+      if (balance) total += accountAmount(account, balance, source.basis, source.reverseSign === true);
+    }
+    return round2(total);
+  };
+  const linkedAmount = async (source: any, period: Period, label: string) => {
+    const document = await loadSourceDocument(source.sourceWorkbookId, context);
+    const sourceRow = document.rows?.find((item: any) => item.rowId === source.sourceRowId);
+    const sourceCell = sourceRow?.cells?.find((item: any) => item.columnId === source.sourceColumnId);
+    if (!sourceRow || sourceRow.kind === "heading" || !sourceCell || sourceCell.sourceType === "blank") {
+      throw new Error(`The linked line for "${label}" has no amount`);
+    }
+    const sourceResult = await evaluateWorkbook(document, periods, context, nextStack);
+    const result = sourceResult.values.get(valueKey(source.sourceRowId, source.sourceColumnId, period.periodId));
+    if (result === undefined) throw new Error(`The linked amount for "${label}" no longer exists`);
+    return { amount: result, label: `${document.workbookNo || document.title} · ${sourceRow.label}` };
+  };
 
   for (const row of workbook.rows || []) {
     const cells = new Map(
       (row.cells || []).map((cell: any) => [cell.columnId, cell]),
     );
     const accountBreakdown: Record<string, AccountBreakdownNode[]> = {};
+    const adjustmentBreakdown: Record<string, Record<string, any>> = {};
     for (const column of columns) {
       const cell: any = cells.get(column.columnId);
       if (cell?.sourceType === "account") {
@@ -528,75 +630,103 @@ async function evaluateWorkbook(
         );
       }
     }
-    const valuesByPeriod: Record<string, Record<string, number>> = {};
+    const valuesByPeriod: Record<string, Record<string, number | null>> = {};
     for (let periodIndex = 0; periodIndex < periods.length; periodIndex++) {
       const period = periods[periodIndex];
       const balances = periodBalances[periodIndex];
-      const savedPeriod =
-        workbook.periods?.find(
+      const matchingPeriods =
+        workbook.periods?.filter(
           (saved: any) =>
             new Date(saved.start).getTime() === period.start.getTime() &&
             new Date(saved.end).getTime() === period.end.getTime(),
-        ) || workbook.periods?.[periodIndex];
+        ) || [];
+      const savedPeriod = matchingPeriods.find((saved: any) => saved.periodId === period.periodId) ||
+        (matchingPeriods.length === 1 ? matchingPeriods[0] : undefined);
       valuesByPeriod[period.periodId] = {};
       for (const column of columns) {
         const cell: any = cells.get(column.columnId) || { sourceType: "blank" };
-        let amount = 0;
+        let amount: number | null = 0;
         if (row.kind !== "heading") {
           if (cell.sourceType === "account") {
-            for (const id of getAccountIds(cell.accountIds || [], accounts)) {
-              const account = accountById.get(id);
-              const balance = balances.get(id);
-              if (!account || !balance) continue;
-              amount += accountAmount(
-                account,
-                balance,
-                cell.basis,
-                cell.reverseSign === true,
-              );
-            }
+            amount = accountTotal(cell, balances, row.label);
           } else if (cell.sourceType === "manual") {
-            amount = Number(
-              cell.manualValues?.find(
-                (entry: any) => entry.periodId === (savedPeriod?.periodId || period.periodId),
-              )?.amount || 0,
-            );
+            amount = savedPeriod
+              ? Number(
+                  cell.manualValues?.find(
+                    (entry: any) => entry.periodId === savedPeriod.periodId,
+                  )?.amount ?? 0,
+                )
+              : null;
           } else if (cell.sourceType === "formula") {
             amount = (cell.formulaTerms || []).reduce(
-              (total: number, term: any) => {
+              (total: number | null, term: any) => {
                 const operand = values.get(
                   valueKey(term.rowId, term.columnId, period.periodId),
                 );
                 if (operand === undefined) {
                   throw new Error(`A calculation reference in "${row.label}" is missing`);
                 }
-                return total + (term.operation === "less" ? -operand : operand);
+                if (total === null || operand === null) return null;
+                const referencedRow =
+                  term.rowId === row.rowId || term.overrideOperation === true
+                    ? row
+                    : (workbook.rows || []).find(
+                        (candidate: any) => candidate.rowId === term.rowId,
+                      );
+                const operation =
+                  term.rowId === row.rowId || term.overrideOperation === true
+                    ? term.operation === "less"
+                      ? "less"
+                      : "add"
+                    : calculationOperation(referencedRow, term.operation);
+                return total + (operation === "less" ? -operand : operand);
               },
               0,
             );
           } else if (cell.sourceType === "workbook") {
-            const source = await loadSourceDocument(
-              cell.sourceWorkbookId,
-              context,
-            );
-            const sourceResult = await evaluateWorkbook(
-              source,
-              periods,
-              context,
-              nextStack,
-            );
-            amount =
-              sourceResult.values.get(
-                valueKey(cell.sourceRowId, cell.sourceColumnId, period.periodId),
-              ) || 0;
+            amount = (await linkedAmount(cell, period, row.label)).amount;
+          }
+          if (cell.adjustments?.length) {
+            const base = amount === null ? null : round2(amount);
+            const details: { operation: string; label: string; amount: number | null }[] = [];
+            const hasPeriodSpecificAdjustments = cell.adjustments.some((adjustment: any) => adjustment.periodId);
+            if (!savedPeriod && hasPeriodSpecificAdjustments) {
+              amount = null;
+            } else {
+              for (const adjustment of cell.adjustments) {
+                if (adjustment.periodId && adjustment.periodId !== savedPeriod?.periodId) continue;
+                let adjustmentAmount: number | null;
+                let label: string;
+                if (adjustment.sourceType === "account") {
+                  adjustmentAmount = accountTotal(adjustment, balances, row.label);
+                  label = (adjustment.accountIds || []).map((id: string) => accountById.get(id)?.name || id).join(", ");
+                } else if (adjustment.sourceType === "workbook") {
+                  const linked = await linkedAmount(adjustment, period, row.label);
+                  adjustmentAmount = linked.amount;
+                  label = linked.label;
+                } else {
+                  throw new Error(`Unsupported adjustment source in "${row.label}"`);
+                }
+                details.push({ operation: adjustment.operation, label, amount: adjustmentAmount });
+                amount = amount === null || adjustmentAmount === null
+                  ? null
+                  : amount + (adjustment.operation === "less" ? -adjustmentAmount : adjustmentAmount);
+              }
+            }
+            if (details.length || (!savedPeriod && hasPeriodSpecificAdjustments)) {
+              adjustmentBreakdown[column.columnId] ||= {};
+              adjustmentBreakdown[column.columnId][period.periodId] = {
+                base, adjustments: details, total: amount === null ? null : round2(amount),
+              };
+            }
           }
         }
-        amount = round2(amount);
+        if (amount !== null) amount = round2(amount);
         values.set(valueKey(row.rowId, column.columnId, period.periodId), amount);
         valuesByPeriod[period.periodId][column.columnId] = amount;
       }
     }
-    evaluatedRows.push({ ...row, values: valuesByPeriod, accountBreakdown });
+    evaluatedRows.push({ ...row, values: valuesByPeriod, accountBreakdown, adjustmentBreakdown });
   }
 
   const result = { rows: evaluatedRows, values };
@@ -619,6 +749,29 @@ async function getWorkbookNumber(workbookType: FinancialWorkbookType) {
     return match ? Math.max(max, Number(match[1])) : max;
   }, 0);
   return `${prefix} ${String(highest + 1).padStart(2, "0")}`;
+}
+
+async function resolveWorkbookNumber(
+  workbookType: FinancialWorkbookType,
+  requestedNumber?: unknown,
+  excludeId?: string,
+) {
+  const workbookNo =
+    typeof requestedNumber === "string" ? requestedNumber.trim() : "";
+  if (!workbookNo) {
+    if (excludeId) throw new Error("Enter a worksheet number");
+    return getWorkbookNumber(workbookType);
+  }
+  if (workbookNo.length > 50) {
+    throw new Error("Worksheet number must be 50 characters or fewer");
+  }
+  const duplicate = await FinancialWorkbook.exists({
+    workbookType,
+    workbookNo,
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+  });
+  if (duplicate) throw new Error("This worksheet number is already in use");
+  return workbookNo;
 }
 
 export const financialWorkbookService = {
@@ -676,7 +829,10 @@ export const financialWorkbookService = {
     }
     const workbook = normalizeWorkbook(payload, workbookType);
     await validateSources(workbookType, workbook.rows);
-    const workbookNo = await getWorkbookNumber(workbookType);
+    const workbookNo = await resolveWorkbookNumber(
+      workbookType,
+      payload?.workbookNo,
+    );
     return FinancialWorkbook.create({
       ...workbook,
       workbookNo,
@@ -693,7 +849,10 @@ export const financialWorkbookService = {
       existing.workbookType as FinancialWorkbookType,
     );
     const dependents = await FinancialWorkbook.find({
-      "rows.cells.sourceWorkbookId": id,
+      $or: [
+        { "rows.cells.sourceWorkbookId": id },
+        { "rows.cells.adjustments.sourceWorkbookId": id },
+      ],
     })
       .select("title rows")
       .lean();
@@ -702,14 +861,19 @@ export const financialWorkbookService = {
     for (const dependent of dependents) {
       for (const row of dependent.rows || []) {
         for (const cell of (row as any).cells || []) {
-          if (
-            cell.sourceWorkbookId === id &&
-            (!rowIds.has(cell.sourceRowId) ||
-              !columnIds.has(cell.sourceColumnId))
-          ) {
-            throw new Error(
-              `"${row.label}" in "${dependent.title}" uses a line or amount column in this worksheet`,
-            );
+          for (const reference of [cell, ...(cell.adjustments || [])]) {
+            const targetRow = workbook.rows.find((item: any) => item.rowId === reference.sourceRowId);
+            const targetCell = targetRow?.cells.find((item: any) => item.columnId === reference.sourceColumnId);
+            if (
+              reference.sourceWorkbookId === id &&
+              (!rowIds.has(reference.sourceRowId) ||
+                !columnIds.has(reference.sourceColumnId) ||
+                targetRow?.kind === "heading" || !targetCell || targetCell.sourceType === "blank")
+            ) {
+              throw new Error(
+                `"${row.label}" in "${dependent.title}" uses a line or amount column in this worksheet`,
+              );
+            }
           }
         }
       }
@@ -719,14 +883,22 @@ export const financialWorkbookService = {
       workbook.rows,
       id,
     );
-    Object.assign(existing, workbook, { updatedBy: userId });
+    const workbookNo = await resolveWorkbookNumber(
+      existing.workbookType as FinancialWorkbookType,
+      payload?.workbookNo || existing.workbookNo,
+      id,
+    );
+    Object.assign(existing, workbook, { workbookNo, updatedBy: userId });
     await existing.save();
     return existing;
   },
 
   async delete(id: string) {
     const linked = await FinancialWorkbook.exists({
-      "rows.cells.sourceWorkbookId": id,
+      $or: [
+        { "rows.cells.sourceWorkbookId": id },
+        { "rows.cells.adjustments.sourceWorkbookId": id },
+      ],
     });
     if (linked) {
       throw new Error("Remove links to this workbook before deleting it");
