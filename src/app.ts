@@ -83,6 +83,8 @@ import statementOfChangesInEquityRoutes from "./routes/statement-of-changes-in-e
 import trialBalanceRoutes from "./routes/trial-balance.routes";
 import ledgerRoutes from "./routes/ledger.routes";
 import financialReportRoutes from "./routes/financial-report.routes";
+import financialAnnexureRoutes from "./routes/financial-annexure.routes";
+import financialWorkbookRoutes from "./routes/financial-workbook.routes";
 
 import dealerLedgerRoutes from "./modules/dealer/ledger/dealer-ledger.routes";
 
@@ -127,6 +129,7 @@ app.use(
       const allowedOrigins = [
         process.env.FRONTEND_URL, // web
         "http://localhost:3000",
+        "http://127.0.0.1:3000",
         "http://localhost:19006", // expo web
       ];
 
@@ -236,6 +239,8 @@ app.use("/api/reports/financial-notes", requireAuth, financialNotesRoutes);
 app.use("/api/reports/changes-in-equity", requireAuth, statementOfChangesInEquityRoutes);
 app.use("/api/reports/trial-balance", requireAuth, trialBalanceRoutes);
 app.use("/api/reports/financial", requireAuth, financialReportRoutes);
+app.use("/api/reports/financial-annexures", requireAuth, financialAnnexureRoutes);
+app.use("/api/reports/financial-workbooks", requireAuth, financialWorkbookRoutes);
 
 app.use("/api/dealer-ledger", dealerLedgerRoutes);
 

@@ -6,6 +6,7 @@ import {
   FinancialReportType,
 } from "../models/financial-report-mapping.model";
 import { getBalancesForPeriod } from "./ledger.service";
+import { financialNoteService } from "./financial-note.service";
 
 type MappingInput = {
   accountId: string;
@@ -57,7 +58,7 @@ async function loadStatementNotes(
       { periodEnd: { $exists: false } },
     ],
   })
-    .select("noteNo title summary statementRef periodStart periodEnd year")
+    .select("noteNo title summary statementRef periodStart periodEnd year noteRows statementTotalRowId")
     .sort({ periodEnd: -1, updatedAt: -1, displayOrder: 1 })
     .lean();
 
@@ -68,7 +69,7 @@ async function loadStatementNotes(
     if (!lineCode) continue;
     const notePeriodEnd = note.periodEnd
       ? new Date(note.periodEnd).getTime()
-      : Date.UTC(note.year, 11, 31, 23, 59, 59, 999);
+      : Date.UTC(note.year, 5, 30, 23, 59, 59, 999);
     if (notePeriodEnd > periodEnd.getTime()) continue;
     const latestPeriod = latestPeriodByLine.get(lineCode);
     if (latestPeriod !== undefined && notePeriodEnd < latestPeriod) continue;
@@ -305,6 +306,11 @@ export const financialReportService = {
       ...group,
       accounts: group.accounts.map((account) => ({
         ...account,
+        noteRefs: (statementNotes.get(account.lineCode) || []).map((note) => ({
+          _id: String(note._id),
+          noteNo: note.noteNo,
+          title: note.title,
+        })),
         noteRef: (statementNotes.get(account.lineCode) || [])
           .map((note) => note.noteNo)
           .join(", "),
@@ -354,12 +360,17 @@ export const financialReportService = {
       nonOperating: [],
       financeCost: [],
       tax: [],
+      otherComprehensiveIncome: [],
     };
     const unmapped: any[] = [];
 
     for (const account of loaded.accounts) {
-      if (account.type !== "Revenue" && account.type !== "Expense") continue;
       const mapping = loaded.mappingByAccount.get(String(account._id));
+      const isProfitLossAccount =
+        account.type === "Revenue" ||
+        account.type === "Expense" ||
+        mapping?.section === "otherComprehensiveIncome";
+      if (!isProfitLossAccount) continue;
       const section = mapping?.section || account.plGroup;
       const current = periodBalances.get(String(account._id));
       const comparison = comparisonBalances?.get(String(account._id));
@@ -412,6 +423,7 @@ export const financialReportService = {
       const financeCost = totalFor("financeCost");
       const profitBeforeTax = operatingProfit + nonOperating - financeCost;
       const tax = totalFor("tax");
+      const otherComprehensiveIncome = totalFor("otherComprehensiveIncome");
       return {
         totalRevenue: roundMoney(revenue),
         totalCost: roundMoney(cost),
@@ -424,6 +436,10 @@ export const financialReportService = {
         profitBeforeTax: roundMoney(profitBeforeTax),
         totalTax: roundMoney(tax),
         netProfit: roundMoney(profitBeforeTax - tax),
+        otherComprehensiveIncome: roundMoney(otherComprehensiveIncome),
+        totalComprehensiveIncome: roundMoney(
+          profitBeforeTax - tax + otherComprehensiveIncome,
+        ),
       };
     };
     const compareBuckets = Object.fromEntries(
@@ -437,6 +453,53 @@ export const financialReportService = {
       loaded.mappings.map((mapping) => mapping.lineCode),
       to,
     );
+    const statementTotalsByLine = new Map<string, { amount: number; compareAmount?: number }>();
+    for (const [lineCode, linkedNotes] of statementNotes) {
+      const note = linkedNotes.find((candidate) =>
+        candidate.statementTotalRowId ||
+        candidate.statementRef?.totalRowId,
+      );
+      if (!note) continue;
+      const totalRowId = note.statementTotalRowId || note.statementRef?.totalRowId;
+      const calculated = await financialNoteService.getNoteWithCurrentBalances(
+        String(note._id),
+        {
+          periodStart: from,
+          periodEnd: to,
+          comparativePeriodStart: compareFrom,
+          comparativePeriodEnd: compareTo,
+        },
+      );
+      const currentTotal = calculated.noteRows?.find(
+        (row: any) => row.rowId === totalRowId,
+      );
+      if (!currentTotal) continue;
+      statementTotalsByLine.set(lineCode, {
+        amount: Number(currentTotal.amount) || 0,
+        compareAmount: Number(currentTotal.comparativeAmount) || 0,
+      });
+    }
+    for (const entries of Object.values(buckets)) {
+      const usedLines = new Set<string>();
+      for (const entry of entries) {
+        const total = statementTotalsByLine.get(entry.lineCode);
+        if (!total) continue;
+        const isFirst = !usedLines.has(entry.lineCode);
+        usedLines.add(entry.lineCode);
+        entry.amount = isFirst ? roundMoney(total.amount) : 0;
+        entry.compareAmount = isFirst ? roundMoney(total.compareAmount || 0) : 0;
+      }
+    }
+    for (const entries of Object.values(compareBuckets)) {
+      for (const entry of entries) {
+        const currentEntry = Object.values(buckets).reduce<any>(
+          (found, sectionEntries) =>
+            found || sectionEntries.find((candidate: any) => candidate.accountId === entry.accountId),
+          undefined,
+        );
+        if (currentEntry) entry.amount = currentEntry.compareAmount || 0;
+      }
+    }
 
     return {
       from,

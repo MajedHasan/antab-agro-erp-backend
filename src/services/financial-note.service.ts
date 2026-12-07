@@ -1,6 +1,7 @@
 // src/services/financial-note.service.ts
 import { createCrudService } from "./crud.service";
 import { FinancialNote } from "../models/financial-note.model";
+import { FinancialAnnexure } from "../models/financial-annexure.model";
 import { Account } from "../models/account.model";
 import { getBalancesForPeriod } from "./ledger.service";
 import { Types } from "mongoose";
@@ -25,6 +26,7 @@ type RawAccount = {
   _id: any;
   code: string;
   name: string;
+  type: string;
   parent?: any;
   balance?: number;
   openingBalance?: number;
@@ -56,15 +58,15 @@ function parseNoteDate(value: unknown, endOfDate = false) {
 function getNotePeriod(note: { year: number; periodStart?: Date; periodEnd?: Date }) {
   return {
     periodStart:
-      note.periodStart || new Date(Date.UTC(note.year, 0, 1, 0, 0, 0, 0)),
+      note.periodStart || new Date(Date.UTC(note.year - 1, 6, 1, 0, 0, 0, 0)),
     periodEnd:
-      note.periodEnd || new Date(Date.UTC(note.year, 11, 31, 23, 59, 59, 999)),
+      note.periodEnd || new Date(Date.UTC(note.year, 5, 30, 23, 59, 59, 999)),
   };
 }
 
 async function loadAllAccounts(): Promise<RawAccount[]> {
   return Account.find({ deletedAt: { $exists: false } })
-    .select("_id code name parent balance openingBalance closingBalance")
+    .select("_id code name type parent balance openingBalance closingBalance")
     .lean() as any;
 }
 
@@ -293,6 +295,250 @@ function parseIds(input: any[]): string[] {
     .filter((id) => Types.ObjectId.isValid(id));
 }
 
+function normalizeNoteRows(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set<string>();
+  const rows = value.map((raw: any, index) => {
+    const rowId = String(raw?.rowId || `row-${index + 1}`).trim();
+    const label = String(raw?.label || "").trim();
+    const kind = raw?.kind || "account";
+    if (!rowId || ids.has(rowId)) throw new Error("Note row IDs must be unique");
+    if (!label) throw new Error("Every note row needs a particulars label");
+    if (!["account", "formula", "manual", "heading"].includes(kind)) {
+      throw new Error(`Unsupported note row type: ${kind}`);
+    }
+    ids.add(rowId);
+    const accountIds = kind === "account" ? parseIds(raw.accountIds || []) : [];
+    if (kind === "account" && !accountIds.length) {
+      throw new Error(`Choose at least one account for "${label}"`);
+    }
+    const balanceBasis = raw.balanceBasis || "periodMovement";
+    if (!["opening", "periodMovement", "closing"].includes(balanceBasis)) {
+      throw new Error(`Unsupported balance basis for "${label}"`);
+    }
+    if (
+      kind === "manual" &&
+      (!Number.isFinite(Number(raw.manualAmount)) ||
+        !Number.isFinite(Number(raw.comparativeManualAmount)))
+    ) {
+      throw new Error(`Enter current and comparative amounts for "${label}"`);
+    }
+    const formulaTerms = Array.isArray(raw.formulaTerms)
+      ? raw.formulaTerms.map((term: any) => ({
+          rowId: String(term.rowId || ""),
+          operation: term.operation === "less" ? "less" : "add",
+        }))
+      : [];
+    if (kind === "formula" && !formulaTerms.length) {
+      throw new Error(`Add at least one calculation line for "${label}"`);
+    }
+    return {
+      rowId,
+      label,
+      kind,
+      operation: raw.operation === "less" ? "less" : raw.operation === "add" ? "add" : "none",
+      accountIds,
+      balanceBasis,
+      formulaTerms,
+      manualAmount: kind === "manual" ? Number(raw.manualAmount) : undefined,
+      comparativeManualAmount:
+        kind === "manual" ? Number(raw.comparativeManualAmount) : undefined,
+      reverseSign: raw.reverseSign === true,
+    };
+  });
+  const knownIds = new Set<string>();
+  for (const row of rows) {
+    for (const term of row.formulaTerms) {
+      if (!knownIds.has(term.rowId)) {
+        throw new Error(`Calculation "${row.label}" must refer only to earlier rows`);
+      }
+    }
+    knownIds.add(row.rowId);
+  }
+  return rows;
+}
+
+function normalizePpeRows(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set<string>();
+  return value.map((raw: any, index) => {
+    const rowId = String(raw?.rowId || `ppe-${index + 1}`).trim();
+    const label = String(raw?.label || "").trim();
+    const rate = Number(raw?.rate ?? 0);
+    if (!rowId || ids.has(rowId)) {
+      throw new Error("PPE schedule row IDs must be unique");
+    }
+    ids.add(rowId);
+    if (!label) throw new Error("Every PPE schedule row needs a particulars label");
+    if (!Number.isFinite(rate) || rate < 0) {
+      throw new Error(`Enter a valid depreciation rate for "${label}"`);
+    }
+    const costAccountIds = parseIds(raw.costAccountIds || []);
+    if (!costAccountIds.length) {
+      throw new Error(`Choose a cost account for "${label}"`);
+    }
+    return {
+      rowId,
+      label,
+      rate,
+      costAccountIds,
+      costAdditionAccountIds: parseIds(raw.costAdditionAccountIds || []),
+      disposalAccountIds: parseIds(raw.disposalAccountIds || []),
+      depreciationAccountIds: parseIds(raw.depreciationAccountIds || []),
+      depreciationExpenseAccountIds: parseIds(raw.depreciationExpenseAccountIds || []),
+      adjustmentAccountIds: parseIds(raw.adjustmentAccountIds || []),
+    };
+  });
+}
+
+function normalAmount(accountType: string, debitCreditAmount: number) {
+  return accountType === "Asset" || accountType === "Expense"
+    ? debitCreditAmount
+    : -debitCreditAmount;
+}
+
+function amountAtBasis(balance: any, basis: string) {
+  if (!balance) return 0;
+  if (basis === "opening") return Number(balance.opening || 0);
+  if (basis === "closing") return Number(balance.closing || 0);
+  return Number(balance.periodDr || 0) - Number(balance.periodCr || 0);
+}
+
+function selectedAccounts(accountIds: string[], childrenMap: Map<string, RawAccount[]>) {
+  const selected = new Set(accountIds);
+  const excluded = new Set<string>();
+  const collect = (id: string) => {
+    for (const child of childrenMap.get(id) || []) {
+      const childId = String(child._id);
+      if (selected.has(childId)) excluded.add(childId);
+      collect(childId);
+    }
+  };
+  accountIds.forEach(collect);
+  return accountIds.filter((id) => !excluded.has(id));
+}
+
+function calculateNoteRows(
+  rows: any[],
+  balances: Map<string, any>,
+  accountsById: Map<string, RawAccount>,
+  childrenMap: Map<string, RawAccount[]>,
+  manualBasis: "current" | "comparative" = "current",
+) {
+  const values = new Map<string, number>();
+  const evaluated = rows.map((row) => {
+    let amount = 0;
+    let sources: any[] = [];
+    if (row.kind === "account") {
+      const roots = selectedAccounts(
+        parseIds(row.accountIds || []),
+        childrenMap,
+      );
+      const contributingIds: string[] = [];
+      const collect = (id: string) => {
+        contributingIds.push(id);
+        for (const child of childrenMap.get(id) || []) collect(String(child._id));
+      };
+      roots.forEach(collect);
+      sources = contributingIds.map((id) => {
+        const account = accountsById.get(id);
+        if (!account) return null;
+        const value = normalAmount(
+          account.type,
+          amountAtBasis(balances.get(id), row.balanceBasis),
+        ) * (row.reverseSign ? -1 : 1);
+        amount += value;
+        return {
+          accountId: id,
+          code: account.code,
+          name: account.name,
+          amount: round2(value),
+        };
+      }).filter(Boolean);
+    } else if (row.kind === "manual") {
+      amount = Number(
+        manualBasis === "current"
+          ? row.manualAmount || 0
+          : row.comparativeManualAmount || 0,
+      );
+    } else if (row.kind === "formula") {
+      amount = row.formulaTerms.reduce((total: number, term: any) => {
+        const operand = values.get(String(term.rowId));
+        if (operand === undefined) {
+          throw new Error(`Invalid formula reference in "${row.label}"`);
+        }
+        return total + (term.operation === "less" ? -operand : operand);
+      }, 0);
+    }
+    values.set(row.rowId, amount);
+    return { ...row, amount: round2(amount), sources };
+  });
+  return evaluated;
+}
+
+function calculatePpeRows(
+  rows: any[],
+  balances: Map<string, any>,
+  accountsById: Map<string, RawAccount>,
+  childrenMap: Map<string, RawAccount[]>,
+) {
+  const sumSelected = (
+    accountIds: string[],
+    basis: "opening" | "periodMovement",
+    reverse = false,
+  ) => {
+    const roots = selectedAccounts(parseIds(accountIds || []), childrenMap);
+    const ids: string[] = [];
+    const collect = (id: string) => {
+      ids.push(id);
+      for (const child of childrenMap.get(id) || []) collect(String(child._id));
+    };
+    roots.forEach(collect);
+    return ids.reduce((total, id) => {
+      const account = accountsById.get(id);
+      if (!account) return total;
+      const amount = normalAmount(
+        account.type,
+        amountAtBasis(balances.get(id), basis),
+      );
+      return total + amount * (reverse ? -1 : 1);
+    }, 0);
+  };
+  return rows.map((row) => {
+    const costOpening = sumSelected(row.costAccountIds, "opening");
+    const costAdditions = sumSelected(
+      row.costAdditionAccountIds,
+      "periodMovement",
+    );
+    const costDisposals = Math.abs(sumSelected(row.disposalAccountIds, "periodMovement"));
+    const costClosing = costOpening + costAdditions - costDisposals;
+    const depreciationOpening = sumSelected(row.depreciationAccountIds, "opening", true);
+    const depreciationCharged = sumSelected(
+      row.depreciationExpenseAccountIds,
+      "periodMovement",
+    );
+    const depreciationAdjustment = sumSelected(
+      row.adjustmentAccountIds,
+      "periodMovement",
+      true,
+    );
+    const depreciationClosing =
+      depreciationOpening + depreciationCharged + depreciationAdjustment;
+    return {
+      ...row,
+      costOpening: round2(costOpening),
+      costAdditions: round2(costAdditions),
+      costDisposals: round2(costDisposals),
+      costClosing: round2(costClosing),
+      depreciationOpening: round2(depreciationOpening),
+      depreciationCharged: round2(depreciationCharged),
+      depreciationAdjustment: round2(depreciationAdjustment),
+      depreciationClosing: round2(depreciationClosing),
+      writtenDownValue: round2(costClosing - depreciationClosing),
+    };
+  });
+}
+
 /* ============================================================
    SERVICE
    ============================================================ */
@@ -342,18 +588,35 @@ export const financialNoteService = {
     if (!payload.title) throw new Error("Title is required");
     if (!payload.year) throw new Error("Year is required");
     if (!payload.statement) throw new Error("Statement is required");
+    if (
+      payload.annexureId &&
+      !Types.ObjectId.isValid(String(payload.annexureId))
+    ) {
+      throw new Error("Invalid annexure");
+    }
+    if (
+      payload.annexureId &&
+      !(await FinancialAnnexure.exists({ _id: payload.annexureId }))
+    ) {
+      throw new Error("The selected annexure does not exist");
+    }
 
     const year = Number(payload.year);
     const periodStart =
       parseNoteDate(payload.periodStart) ||
-      new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0));
+      new Date(Date.UTC(year - 1, 6, 1, 0, 0, 0, 0));
     const periodEnd =
       parseNoteDate(payload.periodEnd, true) ||
-      new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
-    const comparativePeriodEnd = parseNoteDate(
-      payload.comparativePeriodEnd,
-      true,
-    );
+      new Date(Date.UTC(year, 5, 30, 23, 59, 59, 999));
+    const comparativePeriodStart =
+      parseNoteDate(payload.comparativePeriodStart) ||
+      new Date(Date.UTC(year - 2, 6, 1, 0, 0, 0, 0));
+    const comparativePeriodEnd =
+      parseNoteDate(payload.comparativePeriodEnd, true) ||
+      new Date(Date.UTC(year - 1, 5, 30, 23, 59, 59, 999));
+    if (comparativePeriodStart > comparativePeriodEnd) {
+      throw new Error("Comparative period start must be on or before its end");
+    }
     if (periodStart > periodEnd) {
       throw new Error("Period start must be on or before period end");
     }
@@ -367,7 +630,7 @@ export const financialNoteService = {
       accountIds,
       periodStart,
       periodEnd,
-      parseNoteDate(payload.comparativePeriodStart),
+      comparativePeriodStart,
       comparativePeriodEnd,
       payload.statementRef?.reportType,
     );
@@ -390,10 +653,14 @@ export const financialNoteService = {
       statementRef: payload.statementRef || undefined,
       periodStart,
       periodEnd,
-      comparativePeriodStart:
-        parseNoteDate(payload.comparativePeriodStart) || undefined,
+      comparativePeriodStart,
       comparativePeriodEnd,
       annexureTitle: payload.annexureTitle || undefined,
+      noteRows: normalizeNoteRows(payload.noteRows),
+      annexureType: payload.annexureType || "NONE",
+      annexureRows: normalizePpeRows(payload.annexureRows),
+      statementTotalRowId: payload.statementTotalRowId || undefined,
+      annexureId: payload.annexureId || null,
       relatedAccounts: resolvedAccounts,
       sections: initialSections,
       versions: [
@@ -401,6 +668,10 @@ export const financialNoteService = {
           versionNo: 1,
           content: initialContent,
           sections: initialSections,
+          noteRows: normalizeNoteRows(payload.noteRows),
+          annexureType: payload.annexureType || "NONE",
+          annexureRows: normalizePpeRows(payload.annexureRows),
+          statementTotalRowId: payload.statementTotalRowId || undefined,
           summary,
           author: payload.author || "System",
           createdAt: new Date(),
@@ -434,6 +705,9 @@ export const financialNoteService = {
       "comparativePeriodStart",
       "comparativePeriodEnd",
       "annexureTitle",
+      "annexureType",
+      "statementTotalRowId",
+      "annexureId",
     ] as const;
     for (const f of mutable) {
       if (payload[f] !== undefined) {
@@ -447,9 +721,34 @@ export const financialNoteService = {
         (existing as any)[f] = parsed;
       }
     }
+    if (payload.noteRows !== undefined) {
+      existing.set("noteRows", normalizeNoteRows(payload.noteRows));
+    }
+    if (
+      payload.annexureId &&
+      !Types.ObjectId.isValid(String(payload.annexureId))
+    ) {
+      throw new Error("Invalid annexure");
+    }
+    if (
+      payload.annexureId &&
+      !(await FinancialAnnexure.exists({ _id: payload.annexureId }))
+    ) {
+      throw new Error("The selected annexure does not exist");
+    }
+    if (payload.annexureRows !== undefined) {
+      existing.set("annexureRows", normalizePpeRows(payload.annexureRows));
+    }
     const period = getNotePeriod(existing);
     if (period.periodStart > period.periodEnd) {
       throw new Error("Period start must be on or before period end");
+    }
+    if (
+      existing.comparativePeriodStart &&
+      existing.comparativePeriodEnd &&
+      existing.comparativePeriodStart > existing.comparativePeriodEnd
+    ) {
+      throw new Error("Comparative period start must be on or before its end");
     }
 
     let newSections = existing.sections as any[];
@@ -478,6 +777,10 @@ export const financialNoteService = {
       versionNo: nextVersionNo,
       content: payload.content ?? existing.versions[0]?.content ?? "",
       sections: newSections,
+      noteRows: (existing as any).noteRows || [],
+      annexureType: (existing as any).annexureType || "NONE",
+      annexureRows: (existing as any).annexureRows || [],
+      statementTotalRowId: (existing as any).statementTotalRowId,
       summary: payload.summary ?? existing.versions[0]?.summary ?? "",
       author: payload.author || "System",
       createdAt: new Date(),
@@ -488,21 +791,47 @@ export const financialNoteService = {
     return existing;
   },
 
-  async getNoteWithCurrentBalances(id: string) {
+  async getNoteWithCurrentBalances(
+    id: string,
+    periodOverride?: {
+      periodStart: Date;
+      periodEnd: Date;
+      comparativePeriodStart?: Date;
+      comparativePeriodEnd?: Date;
+    },
+  ) {
     const note = await FinancialNote.findById(id).lean();
     if (!note) throw new Error("Note not found");
 
     const related = ((note as any).relatedAccounts || []) as any[];
 
-    const period = getNotePeriod(note);
-    const refreshed = await resolveAccountsWithRollup(
-      related.map((ra) => String(ra.account)),
-      period.periodStart,
-      period.periodEnd,
-      note.comparativePeriodStart,
-      note.comparativePeriodEnd,
-      note.statementRef?.reportType,
-    );
+    const period = periodOverride || getNotePeriod(note);
+    const comparativePeriodStart = periodOverride
+      ? periodOverride.comparativePeriodStart
+      : note.comparativePeriodStart;
+    const comparativePeriodEnd = periodOverride
+      ? periodOverride.comparativePeriodEnd
+      : note.comparativePeriodEnd;
+    const accounts = await loadAllAccounts();
+    const accountsById = new Map(accounts.map((account) => [String(account._id), account]));
+    const childrenMap = buildChildrenMap(accounts);
+    const [refreshed, currentBalances, comparativeBalances] = await Promise.all([
+      resolveAccountsWithRollup(
+        related.map((ra) => String(ra.account)),
+        period.periodStart,
+        period.periodEnd,
+        comparativePeriodStart,
+        comparativePeriodEnd,
+        note.statementRef?.reportType,
+      ),
+      getBalancesForPeriod(period.periodStart, period.periodEnd),
+      comparativePeriodEnd
+        ? getBalancesForPeriod(
+            comparativePeriodStart,
+            comparativePeriodEnd,
+          )
+        : Promise.resolve(new Map()),
+    ]);
 
     const enriched = refreshed.map((r) => ({
       ...r,
@@ -512,11 +841,117 @@ export const financialNoteService = {
         currentBalance: leaf.snapshotBalance,
       })),
     }));
+    const noteRows = calculateNoteRows(
+      ((note as any).noteRows || []) as any[],
+      currentBalances,
+      accountsById,
+      childrenMap,
+    );
+    const comparativeNoteRows = calculateNoteRows(
+      ((note as any).noteRows || []) as any[],
+      comparativeBalances,
+      accountsById,
+      childrenMap,
+      "comparative",
+    );
+    const comparativeById = new Map(
+      comparativeNoteRows.map((row: any) => [row.rowId, row.amount]),
+    );
+    const currentPpeRows = calculatePpeRows(
+      ((note as any).annexureRows || []) as any[],
+      currentBalances,
+      accountsById,
+      childrenMap,
+    );
+    const comparativePpeRows = calculatePpeRows(
+      ((note as any).annexureRows || []) as any[],
+      comparativeBalances,
+      accountsById,
+      childrenMap,
+    );
+    const comparativePpeById = new Map(
+      comparativePpeRows.map((row: any) => [row.rowId, row]),
+    );
 
     return {
       ...(note as any),
       ...period,
+      comparativePeriodStart,
+      comparativePeriodEnd,
       relatedAccounts: enriched,
+      noteRows: noteRows.map((row: any) => ({
+        ...row,
+        comparativeAmount: comparativeById.get(row.rowId) ?? 0,
+      })),
+      annexureRows: currentPpeRows.map((row: any) => ({
+        ...row,
+        comparativeCostOpening:
+          (comparativePpeById.get(row.rowId) as any)?.costOpening ?? 0,
+        comparativeCostAdditions:
+          (comparativePpeById.get(row.rowId) as any)?.costAdditions ?? 0,
+        comparativeCostClosing:
+          (comparativePpeById.get(row.rowId) as any)?.costClosing ?? 0,
+        comparativeDepreciationOpening:
+          (comparativePpeById.get(row.rowId) as any)?.depreciationOpening ?? 0,
+        comparativeDepreciationCharged:
+          (comparativePpeById.get(row.rowId) as any)?.depreciationCharged ?? 0,
+        comparativeDepreciationAdjustment:
+          (comparativePpeById.get(row.rowId) as any)?.depreciationAdjustment ?? 0,
+        comparativeDepreciationClosing:
+          (comparativePpeById.get(row.rowId) as any)?.depreciationClosing ?? 0,
+        comparativeWrittenDownValue:
+          (comparativePpeById.get(row.rowId) as any)?.writtenDownValue ?? 0,
+      })),
+    };
+  },
+
+  async previewRows(payload: any) {
+    const periodStart = parseNoteDate(payload.periodStart);
+    const periodEnd = parseNoteDate(payload.periodEnd, true);
+    const comparativePeriodStart = parseNoteDate(
+      payload.comparativePeriodStart,
+    );
+    const comparativePeriodEnd = parseNoteDate(
+      payload.comparativePeriodEnd,
+      true,
+    );
+    if (!periodStart || !periodEnd || !comparativePeriodStart || !comparativePeriodEnd) {
+      throw new Error("Current and comparative date ranges are required");
+    }
+    if (periodStart > periodEnd || comparativePeriodStart > comparativePeriodEnd) {
+      throw new Error("Each period start must be on or before its end");
+    }
+    const rows = normalizeNoteRows(payload.noteRows || []);
+    const [accounts, currentBalances, comparativeBalances] = await Promise.all([
+      loadAllAccounts(),
+      getBalancesForPeriod(periodStart, periodEnd),
+      getBalancesForPeriod(comparativePeriodStart, comparativePeriodEnd),
+    ]);
+    const accountsById = new Map(
+      accounts.map((account) => [String(account._id), account]),
+    );
+    const childrenMap = buildChildrenMap(accounts);
+    const current = calculateNoteRows(
+      rows,
+      currentBalances,
+      accountsById,
+      childrenMap,
+    );
+    const comparative = calculateNoteRows(
+      rows,
+      comparativeBalances,
+      accountsById,
+      childrenMap,
+      "comparative",
+    );
+    const comparativeById = new Map(
+      comparative.map((row: any) => [row.rowId, row.amount]),
+    );
+    return {
+      noteRows: current.map((row: any) => ({
+        ...row,
+        comparativeAmount: comparativeById.get(row.rowId) ?? 0,
+      })),
     };
   },
 
@@ -562,6 +997,10 @@ export const financialNoteService = {
       versionNo: (note.versions[0]?.versionNo || 0) + 1,
       content: note.versions[0]?.content || "",
       sections: note.versions[0]?.sections || [],
+      noteRows: (note as any).noteRows || [],
+      annexureType: (note as any).annexureType || "NONE",
+      annexureRows: (note as any).annexureRows || [],
+      statementTotalRowId: (note as any).statementTotalRowId,
       summary: "Finalised",
       author: finalisedBy || "System",
       createdAt: new Date(),
@@ -584,6 +1023,10 @@ export const financialNoteService = {
       versionNo: (note.versions[0]?.versionNo || 0) + 1,
       content: note.versions[0]?.content || "",
       sections: note.versions[0]?.sections || [],
+      noteRows: (note as any).noteRows || [],
+      annexureType: (note as any).annexureType || "NONE",
+      annexureRows: (note as any).annexureRows || [],
+      statementTotalRowId: (note as any).statementTotalRowId,
       summary: "Reopened",
       author: reopenedBy || "System",
       createdAt: new Date(),

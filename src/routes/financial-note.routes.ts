@@ -9,6 +9,7 @@ router.get("/", financialNoteController.list);
 router.get("/next-number", financialNoteController.getNextNumber);
 router.get("/account-tree", financialNoteController.getAccountTree);
 router.post("/preview-rollup", financialNoteController.previewRollup);
+router.post("/preview", financialNoteController.previewRows);
 
 // CRUD
 router.post("/", financialNoteController.create);

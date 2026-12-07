@@ -65,6 +65,15 @@ const noteVersionSchema = new Schema(
     versionNo: { type: Number, required: true },
     content: { type: String, default: "" }, // legacy single-blob content
     sections: { type: [noteSectionSchema], default: [] },
+    noteRows: { type: [Schema.Types.Mixed], default: [] },
+    annexureType: { type: String, enum: ["NONE", "PPE"], default: "NONE" },
+    annexureRows: { type: [Schema.Types.Mixed], default: [] },
+    statementTotalRowId: { type: String },
+    annexureId: {
+      type: Types.ObjectId,
+      ref: "FinancialAnnexure",
+      default: null,
+    },
     summary: { type: String },
     author: { type: String, required: true },
     createdAt: { type: Date, default: Date.now },
@@ -124,13 +133,27 @@ const financialNoteSchema = new Schema(
         enum: ["FINANCIAL_POSITION", "PROFIT_LOSS", "CHANGES_IN_EQUITY"],
       },
       lineCode: { type: String, trim: true },
+      totalRowId: { type: String, trim: true },
     },
 
     periodStart: { type: Date },
     periodEnd: { type: Date },
     comparativePeriodStart: { type: Date },
     comparativePeriodEnd: { type: Date },
+    annexureId: {
+      type: Types.ObjectId,
+      ref: "FinancialAnnexure",
+      default: null,
+    },
     annexureTitle: { type: String, trim: true },
+    noteRows: { type: [Schema.Types.Mixed], default: [] },
+    annexureType: {
+      type: String,
+      enum: ["NONE", "PPE"],
+      default: "NONE",
+    },
+    annexureRows: { type: [Schema.Types.Mixed], default: [] },
+    statementTotalRowId: { type: String },
 
     // ── linked accounts (hierarchy-aware, rolled up) ──
     relatedAccounts: { type: [relatedAccountSchema], default: [] },

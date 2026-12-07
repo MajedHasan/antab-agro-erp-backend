@@ -108,4 +108,11 @@ export const financialNoteController = {
       res.json({ success: true, data });
     } catch (err) { next(err); }
   },
+
+  previewRows: async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const data = await financialNoteService.previewRows(req.body || {});
+      res.json({ success: true, data });
+    } catch (err) { next(err); }
+  },
 };

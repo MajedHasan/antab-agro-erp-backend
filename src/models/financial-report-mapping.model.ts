@@ -16,6 +16,7 @@ export const FINANCIAL_REPORT_SECTIONS = {
     "nonOperating",
     "financeCost",
     "tax",
+    "otherComprehensiveIncome",
   ],
   CHANGES_IN_EQUITY: [
     "shareCapital",
