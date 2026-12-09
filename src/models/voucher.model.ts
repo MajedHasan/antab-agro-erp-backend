@@ -45,6 +45,36 @@ const VoucherSchema = new Schema(
        ===================================================== */
 
     // 🔥 Generic source (party / ledger / entity)
+
+// VOUCHER HEADER FIELDS
+// Transaction category for classification
+transactionCategory: {
+  type: String,
+  enum: ["Purchase", "Sales", "Production", "Adjustment", "Journal", "Contra", "BankReceive", "BankPayment", "CashReceive", "CashPayment"],
+  default: "Journal",
+},
+
+// Operational dimensions for reporting and filtering
+department: {
+  type: String,
+  trim: true,
+},
+
+branch: {
+  type: String,
+  trim: true,
+},
+
+project: {
+  type: String,
+  trim: true,
+},
+
+// Document reference (PO No, Invoice No, GR No, etc.)
+documentReference: {
+  type: String,
+  trim: true,
+},
     source: {
       type: Types.ObjectId,
       refPath: "sourceModel",

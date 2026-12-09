@@ -144,6 +144,7 @@ app.use(
 );
 
 app.use(compression());
+app.use("/api/reports/financial-workbooks", requireAuth, express.json({ limit: "2mb" }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 

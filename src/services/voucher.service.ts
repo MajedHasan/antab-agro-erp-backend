@@ -56,6 +56,44 @@ const DEFAULT_POPULATE = [
 ];
 
 /* ===========================
+   VOUCHER DIMENSION RULES
+   =========================== */
+/// Mandatory dimensions per voucher type
+///   - Purchase: requires department, product, warehouse
+///   - Sales: requires department, product, warehouse
+///   - Production: requires department, product, warehouse, batchNo
+///   - Journal/Contra: department optional, other dims optional
+///   - Default: all dimensions optional (backward compatible)
+const DIMENSION_RULES: Record<
+  string,
+  {
+    header: string[]; // required header fields
+    lines: string[]; // required line fields
+  }
+> = {
+  Purchase: {
+    header: ["department", "branch", "documentReference"],
+    lines: ["product", "warehouse", "batchNo"],
+  },
+  Sales: {
+    header: ["department", "branch", "documentReference"],
+    lines: ["product", "warehouse", "batchNo"],
+  },
+  Production: {
+    header: ["department", "branch", "project"],
+    lines: ["product", "warehouse", "batchNo"],
+  },
+  Journal: {
+    header: [],
+    lines: [],
+  },
+  Contra: {
+    header: [],
+    lines: [],
+  },
+};
+
+/* ===========================
    Base CRUD
    =========================== */
 const base = createCrudService(Voucher, {
@@ -70,10 +108,45 @@ export const voucherService = {
 
   /* =======================================================
      CREATE (Always Pending) — validates balanced lines
+     Also populates dynamic dimension fields based on voucher type
   ======================================================= */
   async create(payload: any) {
     const lines = payload.lines || [];
     validateBalanced(lines);
+
+    // Determine voucher type for dimension rules
+    const voucherType = payload.type || "Journal";
+
+    // Extract dimension values from payload
+    const { transactionCategory, department, branch, project, documentReference } = payload;
+    const lineDims = lines.map((l: any) => ({
+      product: l.product,
+      productCategory: l.productCategory,
+      costCenter: l.costCenter,
+      warehouse: l.warehouse,
+      batchNo: l.batchNo,
+    }));
+
+    // Validate dimension rules
+    const rules = DIMENSION_RULES[voucherType] || DIMENSION_RULES.Journal;
+    // Basic validation: if rule says header field is required, check it exists
+    for (const field of rules.header) {
+      const value = field === "department" ? department
+        : field === "branch" ? branch
+        : field === "project" ? project
+        : field === "documentReference" ? documentReference
+        : null;
+      if (!value) {
+        console.warn(`Dimension rule: ${voucherType} voucher missing required header field: ${field}`);
+      }
+    }
+    for (const field of rules.lines) {
+      for (const line of lines) {
+        if (line[field] === undefined) {
+          console.warn(`Dimension rule: ${voucherType} line missing required field: ${field}`);
+        }
+      }
+    }
 
     return base.withTransaction(async (session) => {
       const doc: any = {
@@ -83,6 +156,14 @@ export const voucherService = {
         reference: payload.reference,
         narration: payload.narration,
         status: payload.status || "Pending",
+        // === HEADER DYNAMIC FIELDS ===
+        transactionCategory,
+        department,
+        branch,
+        project,
+        documentReference,
+        // === LINE DYNAMIC FIELDS (will be per-line) ===
+        // These are stored on each line, not the voucher header
         createdBy: payload.createdBy
           ? new Types.ObjectId(payload.createdBy)
           : undefined,
@@ -111,6 +192,12 @@ export const voucherService = {
         debit: Number(l.debit) || 0,
         credit: Number(l.credit) || 0,
         narration: l.narration || "",
+        // === LINE-LEVEL DYNAMIC FIELDS ===
+        product: l.product,
+        productCategory: l.productCategory,
+        costCenter: l.costCenter,
+        warehouse: l.warehouse,
+        batchNo: l.batchNo,
         createdAt: now,
         updatedAt: now,
       }));

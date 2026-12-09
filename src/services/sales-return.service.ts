@@ -898,6 +898,7 @@ async function finalizeCompletion(
       voucherNo: `SR-${returnDoc.returnNo}-${Date.now()}`,
       date: now(),
       type: "Journal",
+      transactionCategory: "Sales",
       narration: `Sales return ${returnDoc.returnNo} for dealer ${dealer.name}`,
       lines: voucherLines,
       status: "Approved",

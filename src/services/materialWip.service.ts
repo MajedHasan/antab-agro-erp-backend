@@ -757,6 +757,7 @@ export const materialWipService = {
           voucherNo: `WIP-START-${Date.now()}`,
           date: new Date(),
           type: "Journal",
+          transactionCategory: "Production",
           narration: `WIP addition – ${rawMaterial.name} (${qty} ${stock.unit})`,
           lines: [
             {
@@ -1533,6 +1534,7 @@ export const materialWipService = {
             voucherNo: `WIP-RET-${Date.now()}`,
             date: new Date(),
             type: "Journal",
+            transactionCategory: "Production",
             narration: `Return remaining raw material – ${rawMaterialName} (${round3(
               remaining,
             )} ${wip.unit})`,
@@ -1593,6 +1595,7 @@ export const materialWipService = {
           voucherNo: `WIP-CONV-${Date.now()}`,
           date: new Date(),
           type: "Journal",
+          transactionCategory: "Production",
           narration: `Conversion for WIP ${wip._id}`,
           lines: conversionLines,
           status: "Approved",

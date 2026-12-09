@@ -16,7 +16,7 @@ export const ledgerController = {
   async transactions(req: Request, res: Response, next: NextFunction) {
     try {
       const accountId = req.params.accountId;
-      const { from, to, type, status, search, sortBy, sortDir, limit, skip } =
+      const { from, to, type, status, search, sortBy, sortDir, limit, skip, transactionCategory, includeChildren } =
         req.query;
 
       const filter: any = {};
@@ -29,6 +29,8 @@ export const ledgerController = {
       if (sortDir) filter.sortDir = String(sortDir) === "asc" ? "asc" : "desc";
       if (limit) filter.limit = Number(limit);
       if (skip) filter.skip = Number(skip);
+      if (transactionCategory) filter.transactionCategory = String(transactionCategory);
+      if (includeChildren) filter.includeChildren = String(includeChildren) === "true";
 
       const data = await ledgerService.getTransactionsForAccount(
         accountId,
@@ -43,11 +45,11 @@ export const ledgerController = {
   async summary(req: Request, res: Response, next: NextFunction) {
     try {
       const accountId = req.params.accountId;
-      const { from, to } = req.query;
+      const { from, to, includeChildren } = req.query;
       const f = from ? parseISO(String(from)) : undefined;
       const t = to ? parseISO(String(to)) : undefined;
 
-      const data = await ledgerService.getLedgerSummary(accountId, f, t);
+      const data = await ledgerService.getLedgerSummary(accountId, f, t, String(includeChildren) === "true");
       res.json({ success: true, data });
     } catch (err) {
       next(err);

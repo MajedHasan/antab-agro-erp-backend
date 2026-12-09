@@ -83,6 +83,43 @@ function normalizeBalance(
   return reverse ? -normal : normal;
 }
 
+// 🔧 Phase 1: BFRS/IFRS disclosure helper using new account properties
+function generateAccountDisclosure(account: any): string {
+  const lines: string[] = [];
+  
+  // Currency disclosure
+  if (account.bdCurrency) {
+    lines.push(`All amounts in ${account.bdCurrency} unless otherwise stated.`);
+  }
+  
+  // BFRS statement line mapping
+  if (account.financialStatementLine) {
+    lines.push(`Account maps to BFRS ${account.financialStatementLine} line.`);
+  }
+  
+  // Control account disclosure
+  if (account.controlAccount) {
+    lines.push(`Control account: ${account.controlAccount}.`);
+  }
+  
+  // Blocking warning
+  if (account.isBlocking) {
+    lines.push(`This account is blocking. No transactions may be posted without senior approval.`);
+  }
+  
+  // Effective date disclosure
+  if (account.effectiveFrom) {
+    lines.push(`Effective from: ${new Date(account.effectiveFrom).toLocaleDateString()}`);
+  }
+  
+  // Cash flow classification
+  if (account.cashFlowClassification) {
+    lines.push(`Cash flow classification: ${account.cashFlowClassification} activities.`);
+  }
+  
+  return lines.length > 0 ? lines.join(' ') : '';
+}
+
 function calculateRows(
   rows: any[],
   balances: Map<string, any>,

@@ -37,6 +37,15 @@ type EvaluationContext = {
 
 const round2 = (value: number) =>
   Math.round((value + Number.EPSILON) * 100) / 100;
+const transactionCategories = ["Purchase", "Sales", "Production", "Adjustment", "Journal", "Contra", "BankReceive", "BankPayment", "CashReceive", "CashPayment"];
+
+function normalizeCategory(value: unknown, basis: string, label: string) {
+  const category = String(value || "");
+  if (category && (!transactionCategories.includes(category) || basis !== "movement")) {
+    throw new Error(`Choose a valid transaction category for period activity in "${label}"`);
+  }
+  return category;
+}
 
 function calculationOperation(row: any, fallback: unknown = "add"): "add" | "less" {
   if (row?.operation === "less") return "less";
@@ -149,7 +158,7 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
     const cells = columns.map((column, columnIndex) => {
       const cell = cellsByColumn.get(column.columnId) || {};
       const sourceType = kind === "heading" ? "blank" : cell.sourceType || "blank";
-      if (!["account", "workbook", "formula", "manual", "blank"].includes(sourceType)) {
+      if (!["account", "workbook", "formula", "percentage", "manual", "blank"].includes(sourceType)) {
         throw new Error(`Unsupported cell source in "${label}"`);
       }
       const accountIds =
@@ -165,6 +174,8 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
       const basis = ["opening", "movement", "closing"].includes(cell.basis)
         ? cell.basis
         : "movement";
+      const transactionCategory = sourceType === "account"
+        ? normalizeCategory(cell.transactionCategory, basis, label) : "";
       const sourceWorkbookId =
         sourceType === "workbook" ? String(cell.sourceWorkbookId || "") : "";
       if (
@@ -206,6 +217,26 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
           !columnIds.has(term.columnId)
         ) {
           throw new Error(`Calculation for "${label}" must use an earlier worksheet cell`);
+        }
+      }
+      const percentageReference = (value: any) => ({
+        rowId: String(value?.rowId || ""),
+        columnId: String(value?.columnId || ""),
+      });
+      const percentageBase = sourceType === "percentage" ? percentageReference(cell.percentageBase) : undefined;
+      const percentageRate = sourceType === "percentage" ? percentageReference(cell.percentageRate) : undefined;
+      if (sourceType === "percentage") {
+        for (const reference of [percentageBase, percentageRate]) {
+          const sameRowEarlierColumn = reference?.rowId === rowId &&
+            columns.slice(0, columnIndex).some((item) => item.columnId === reference.columnId);
+          if (!reference || (!previousRows.has(reference.rowId) && !sameRowEarlierColumn) || !columnIds.has(reference.columnId)) {
+            throw new Error(`Choose earlier cells for the base and rate in "${label}"`);
+          }
+          const sourceRow = rowsById.get(reference.rowId);
+          const sourceCell = sourceRow?.cells?.find((item: any) => item.columnId === reference.columnId);
+          if (sourceRow?.kind === "heading" || !sourceCell || !sourceCell.sourceType || sourceCell.sourceType === "blank") {
+            throw new Error(`Choose cells with amounts for the base and rate in "${label}"`);
+          }
         }
       }
       const manualValues =
@@ -256,6 +287,8 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
         return {
           periodId, operation, sourceType: adjustmentType, accountIds: ids,
           basis: adjustmentType === "account" ? adjustment.basis : "movement",
+          transactionCategory: adjustmentType === "account"
+            ? normalizeCategory(adjustment.transactionCategory, adjustment.basis, label) : "",
           sourceWorkbookId: workbookId, sourceRowId, sourceColumnId,
         };
       });
@@ -264,10 +297,13 @@ function normalizeRows(input: unknown, columns: Column[], periods: Period[]) {
         sourceType,
         accountIds,
         basis,
+        transactionCategory,
         sourceWorkbookId,
         sourceRowId: String(cell.sourceRowId || ""),
         sourceColumnId: String(cell.sourceColumnId || ""),
         formulaTerms,
+        percentageBase,
+        percentageRate,
         manualValues:
           sourceType === "manual"
             ? periods.map((period) => ({
@@ -339,7 +375,7 @@ async function validateSources(
   if (accountIds.length) {
     const activeCount = await Account.countDocuments({
       _id: { $in: accountIds },
-      deletedAt: { $exists: false },
+      deletedAt: null,
     });
     if (activeCount !== accountIds.length) {
       throw new Error("One or more selected account heads are no longer available");
@@ -400,7 +436,7 @@ async function validateSources(
 
 async function getAccountData(context: EvaluationContext) {
   if (!context.accounts) {
-    const accounts = await Account.find({ deletedAt: { $exists: false } })
+    const accounts = await Account.find({ deletedAt: null })
       .select("_id code name type parent")
       .lean();
     context.accounts = accounts.map((account) => ({
@@ -417,11 +453,12 @@ async function getAccountData(context: EvaluationContext) {
 async function getBalances(
   period: Period,
   context: EvaluationContext,
+  category = "",
 ): Promise<Map<string, any>> {
-  const key = `${period.start.toISOString()}|${period.end.toISOString()}`;
+  const key = `${period.start.toISOString()}|${period.end.toISOString()}|${category}`;
   let pending = context.balances.get(key);
   if (!pending) {
-    pending = getBalancesForPeriod(period.start, period.end);
+    pending = getBalancesForPeriod(period.start, period.end, category || undefined);
     context.balances.set(key, pending);
   }
   return pending;
@@ -620,11 +657,14 @@ async function evaluateWorkbook(
     for (const column of columns) {
       const cell: any = cells.get(column.columnId);
       if (cell?.sourceType === "account") {
+        const breakdownBalances = cell.transactionCategory
+          ? await Promise.all(periods.map((period) => getBalances(period, context, cell.transactionCategory)))
+          : periodBalances;
         accountBreakdown[column.columnId] = buildAccountBreakdown(
           getAccountIds(cell.accountIds || [], accounts),
           accounts,
           periods,
-          periodBalances,
+          breakdownBalances,
           cell.basis,
           cell.reverseSign === true,
         );
@@ -648,7 +688,9 @@ async function evaluateWorkbook(
         let amount: number | null = 0;
         if (row.kind !== "heading") {
           if (cell.sourceType === "account") {
-            amount = accountTotal(cell, balances, row.label);
+            const selectedBalances = cell.transactionCategory
+              ? await getBalances(period, context, cell.transactionCategory) : balances;
+            amount = accountTotal(cell, selectedBalances, row.label);
           } else if (cell.sourceType === "manual") {
             amount = savedPeriod
               ? Number(
@@ -683,6 +725,11 @@ async function evaluateWorkbook(
               },
               0,
             );
+          } else if (cell.sourceType === "percentage") {
+            const base = values.get(valueKey(cell.percentageBase.rowId, cell.percentageBase.columnId, period.periodId));
+            const rate = values.get(valueKey(cell.percentageRate.rowId, cell.percentageRate.columnId, period.periodId));
+            if (base === undefined || rate === undefined) throw new Error(`A percentage reference in "${row.label}" is missing`);
+            amount = base === null || rate === null ? null : base * rate / 100;
           } else if (cell.sourceType === "workbook") {
             amount = (await linkedAmount(cell, period, row.label)).amount;
           }
@@ -698,8 +745,11 @@ async function evaluateWorkbook(
                 let adjustmentAmount: number | null;
                 let label: string;
                 if (adjustment.sourceType === "account") {
-                  adjustmentAmount = accountTotal(adjustment, balances, row.label);
+                  const selectedBalances = adjustment.transactionCategory
+                    ? await getBalances(period, context, adjustment.transactionCategory) : balances;
+                  adjustmentAmount = accountTotal(adjustment, selectedBalances, row.label);
                   label = (adjustment.accountIds || []).map((id: string) => accountById.get(id)?.name || id).join(", ");
+                  if (adjustment.transactionCategory) label += ` · ${adjustment.transactionCategory}`;
                 } else if (adjustment.sourceType === "workbook") {
                   const linked = await linkedAmount(adjustment, period, row.label);
                   adjustmentAmount = linked.amount;
@@ -909,7 +959,7 @@ export const financialWorkbookService = {
   },
 
   async accounts() {
-    return Account.find({ deletedAt: { $exists: false } })
+    return Account.find({ deletedAt: null })
       .select("_id code name type parent")
       .sort({ code: 1 })
       .lean();

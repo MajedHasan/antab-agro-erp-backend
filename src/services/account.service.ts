@@ -336,7 +336,7 @@ async function ensureAccountExists({
     generatedCode = `${name
       .replace(/\s+/g, "-")
       .toUpperCase()
-      .slice(0, 8)}-${Date.now()}`;
+      .slice(0, 8)}`;
   }
 
   /* =====================================================

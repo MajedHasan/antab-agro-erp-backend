@@ -1434,6 +1434,7 @@ export const salesOrderService = {
         voucherNo: `SALE-${invoice.invoiceNo}-${Date.now()}`,
         date: now(),
         type: "Journal",
+        transactionCategory: "Sales",
         narration: `Sales invoice ${invoice.invoiceNo} for dealer ${dealer.name}`,
         lines: voucherLines,
         status: "Approved",

@@ -13,6 +13,10 @@ type TxFilter = {
   sortDir?: "asc" | "desc";
   limit?: number;
   skip?: number;
+  /** Filter by transaction category (Purchase, Sales, Production, Journal, Contra) */
+  transactionCategory?: string;
+  /** If true, include transactions from child accounts */
+  includeChildren?: boolean;
 };
 
 /** Format a transaction for the ledger UI */
@@ -40,6 +44,7 @@ function formatTransaction(voucher: any, line: any) {
       createdAt: voucher.createdAt,
     },
     type: voucher.type || "Journal",
+    transactionCategory: voucher.transactionCategory || null,
   };
 }
 
@@ -48,7 +53,7 @@ function formatTransaction(voucher: any, line: any) {
    Opening = sum of (debit - credit) from all approved vouchers
    **before** the from date. Period movements are within [from, to].
 ================================================================== */
-export async function getBalancesForPeriod(from?: Date, to?: Date) {
+export async function getBalancesForPeriod(from?: Date, to?: Date, transactionCategory?: string) {
   const pipeline: any[] = [
     // Join voucher
     {
@@ -62,6 +67,7 @@ export async function getBalancesForPeriod(from?: Date, to?: Date) {
     { $unwind: "$voucher" },
     // Only approved vouchers
     { $match: { "voucher.status": "Approved" } },
+    ...(transactionCategory ? [{ $match: { "voucher.transactionCategory": transactionCategory } }] : []),
 
     // Flags: isBeforePeriod, isInPeriod
     {
@@ -155,6 +161,65 @@ export async function getAccountBalance(
   );
 }
 
+/** Enhanced balance details with additional metadata */
+export async function getBalanceDetails(
+  accountId: string,
+  from?: Date,
+  to?: Date,
+) {
+  const balance = await getAccountBalance(accountId, from, to);
+
+  // Fetch voucher statistics for this account in the period
+  const voucherStats = await VoucherLine.aggregate([
+    { $match: { accountId: new Types.ObjectId(accountId) } },
+    {
+      $lookup: {
+        from: "vouchers",
+        localField: "voucherId",
+        foreignField: "_id",
+        as: "voucher",
+      },
+    },
+    { $unwind: "$voucher" },
+    { $match: { "voucher.status": "Approved" } },
+    {
+      $group: {
+        _id: null,
+        transactionCount: { $sum: 1 },
+        uniqueVouchers: { $addToSet: "$voucher._id" },
+        firstTransactionDate: { $min: "$voucher.date" },
+        lastTransactionDate: { $max: "$voucher.date" },
+        totalDebit: { $sum: "$debit" },
+        totalCredit: { $sum: "$credit" },
+      },
+    },
+  ]);
+
+  const stats = voucherStats.length > 0 ? voucherStats[0] : {
+    transactionCount: 0,
+    uniqueVouchers: [],
+    firstTransactionDate: null,
+    lastTransactionDate: null,
+    totalDebit: 0,
+    totalCredit: 0,
+  };
+
+  const uniqueVoucherCount = stats.uniqueVouchers
+    ? new Set(stats.uniqueVouchers.map((v: any) => String(v))).size
+    : 0;
+
+  return {
+    ...balance,
+    transactionCount: stats.transactionCount || 0,
+    uniqueVoucherCount,
+    periodStart: from,
+    periodEnd: to,
+    totalDebit: stats.totalDebit || 0,
+    totalCredit: stats.totalCredit || 0,
+    netMovement: (stats.totalDebit || 0) - (stats.totalCredit || 0),
+  };
+}
+
 /* ==================================================================
    Ledger Service Object
 ================================================================== */
@@ -169,12 +234,31 @@ export const ledgerService = {
   /** Get paginated & filtered transactions for a single account */
   async getTransactionsForAccount(accountId: string, filter: TxFilter = {}) {
     const accountObjectId = new Types.ObjectId(accountId);
+    let accountIds: Types.ObjectId[] = [accountObjectId];
+    const accountLabels = new Map<string, { code: string; name: string }>();
+
+    // If includeChildren is true, fetch all child account IDs
+    if (filter.includeChildren) {
+      const accounts = await Account.find({ deletedAt: null }).select("_id parent code name").lean();
+      for (const account of accounts) accountLabels.set(String(account._id), { code: account.code, name: account.name });
+      const visited = new Set([String(accountObjectId)]);
+      for (let index = 0; index < accountIds.length; index++) {
+        const parentId = String(accountIds[index]);
+        for (const account of accounts) {
+          const id = String(account._id);
+          if (account.parent && String(account.parent) === parentId && !visited.has(id)) {
+            visited.add(id);
+            accountIds.push(new Types.ObjectId(id));
+          }
+        }
+      }
+    }
 
     // 1️⃣ Compute opening balance (sum of all approved txs before from)
     let openingBalance = 0;
     if (filter.from) {
       const agg = await VoucherLine.aggregate([
-        { $match: { accountId: accountObjectId } },
+        { $match: { accountId: { $in: accountIds } } },
         {
           $lookup: {
             from: "vouchers",
@@ -208,7 +292,7 @@ export const ledgerService = {
     if (filter.to) dateFilter.$lte = filter.to;
 
     const pipeline: any[] = [
-      { $match: { accountId: accountObjectId } },
+      { $match: { accountId: { $in: accountIds } } },
       {
         $lookup: {
           from: "vouchers",
@@ -236,6 +320,7 @@ export const ledgerService = {
         "voucher.voucherNo": 1,
         "voucher.date": 1,
         "voucher.type": 1,
+        "voucher.transactionCategory": 1,
         "voucher.status": 1,
         "voucher.reference": 1,
         "voucher.narration": 1,
@@ -246,17 +331,31 @@ export const ledgerService = {
     pipeline.push({ $sort: { "voucher.date": 1, _id: 1 } });
 
     const lines = await VoucherLine.aggregate(pipeline).exec();
-    let txs = lines.map((l: any) => formatTransaction(l.voucher, l));
+    let running = openingBalance;
+    let txs = lines.map((l: any) => {
+      const transaction = formatTransaction(l.voucher, l);
+      const account = accountLabels.get(transaction.accountId);
+      if (account) {
+        transaction.accountCode = account.code;
+        transaction.accountName = account.name;
+      }
+      running += transaction.debit - transaction.credit;
+      return { ...transaction, balance: running };
+    });
 
     // 3️⃣ Filter by type/search
     if (filter.type && filter.type !== "all")
       txs = txs.filter((t) => t.type === filter.type);
+    if (filter.transactionCategory)
+      txs = txs.filter((t) => t.transactionCategory === filter.transactionCategory);
     if (filter.search) {
       const q = filter.search.toLowerCase();
       txs = txs.filter(
         (t) =>
           (t.description || "").toLowerCase().includes(q) ||
-          (t.reference || "").toLowerCase().includes(q),
+          (t.reference || "").toLowerCase().includes(q) ||
+          String(t.journalEntry.entryNumber).toLowerCase().includes(q) ||
+          (t.journalEntry.description || "").toLowerCase().includes(q),
       );
     }
 
@@ -282,12 +381,7 @@ export const ledgerService = {
     const limit = filter.limit || total;
     const pageSlice = txs.slice(skip, skip + limit);
 
-    // 6️⃣ Compute running balance
-    let running = openingBalance;
-    const enriched = pageSlice.map((t) => {
-      running += (t.debit || 0) - (t.credit || 0);
-      return { ...t, balance: running };
-    });
+    const enriched = pageSlice;
 
     const periodDebit = txs.reduce((s, x) => s + (x.debit || 0), 0);
     const periodCredit = txs.reduce((s, x) => s + (x.credit || 0), 0);
@@ -305,51 +399,20 @@ export const ledgerService = {
   },
 
   /** Quick summary stats for a single account */
-  async getLedgerSummary(accountId: string, from?: Date, to?: Date) {
-    const accObj = await getAccountBalance(accountId, from, to);
+  async getLedgerSummary(accountId: string, from?: Date, to?: Date, includeChildren = false) {
+    const result = await this.getTransactionsForAccount(accountId, { from, to, includeChildren, limit: 1 });
     const account = await Account.findById(accountId).lean();
-
-    const pipeline: any[] = [
-      { $match: { accountId: new Types.ObjectId(accountId) } },
-      {
-        $lookup: {
-          from: "vouchers",
-          localField: "voucherId",
-          foreignField: "_id",
-          as: "voucher",
-        },
-      },
-      { $unwind: "$voucher" },
-      { $match: { "voucher.status": "Approved" } },
-    ];
-
-    const dateFilter: any = {};
-    if (from) dateFilter.$gte = from;
-    if (to) dateFilter.$lte = to;
-    if (from || to) pipeline.push({ $match: { "voucher.date": dateFilter } });
-
-    pipeline.push({
-      $group: {
-        _id: null,
-        totalDebit: { $sum: "$debit" },
-        totalCredit: { $sum: "$credit" },
-        count: { $sum: 1 },
-      },
-    });
-
-    const agg = await VoucherLine.aggregate(pipeline).exec();
-    const totalDebit = agg.length ? agg[0].totalDebit : 0;
-    const totalCredit = agg.length ? agg[0].totalCredit : 0;
-    const txCount = agg.length ? agg[0].count : 0;
+    const { openingBalance, periodDebit: totalDebit, periodCredit: totalCredit, closingBalance } = result.totals;
+    const txCount = result.meta.total;
     const avgTransaction =
       txCount > 0 ? (totalDebit + totalCredit) / txCount : 0;
 
     return {
       account: account || null,
-      openingBalance: accObj.opening,
+      openingBalance,
       totalDebit,
       totalCredit,
-      closingBalance: accObj.closing,
+      closingBalance,
       transactionCount: txCount,
       avgTransaction,
     };

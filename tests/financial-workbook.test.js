@@ -12,7 +12,8 @@ const { Account } = require("../src/models/account.model");
 const { FinancialWorkbook } = require("../src/models/financial-workbook.model");
 const { getBalancesForPeriod } = require("../src/services/ledger.service");
 const { financialWorkbookService } = require("../src/services/financial-workbook.service");
-const { replaceWorksheetCell } = require("../../frontend/components/accounts/financial/worksheetCells");
+const { replaceWorksheetCell, stripComputedRow } = require("../../frontend/components/accounts/financial/worksheetCells");
+const { nextYearPeriod, prepareNextYear } = require("../../frontend/components/accounts/financial/nextYear");
 
 const parent = "111111111111111111111111";
 const child = "222222222222222222222222";
@@ -61,6 +62,71 @@ test("saves a source into an empty template cell and replaces an existing cell",
   expect(replaceWorksheetCell([{ columnId: "amount", sourceType: "blank" }], source)).toEqual([source]);
 });
 
+test("worksheet requests exclude large calculated breakdowns but preserve source configuration", () => {
+  const row = { rowId: "sales", cells: [{ columnId: "amount", sourceType: "account", accountIds: [parent] }],
+    values: { current: { amount: 10 } }, accountBreakdown: { amount: "x".repeat(150000) }, adjustmentBreakdown: {} };
+  expect(JSON.stringify(row).length).toBeGreaterThan(100000);
+  expect(stripComputedRow(row)).toEqual({ rowId: "sales", cells: row.cells });
+  expect(JSON.stringify(stripComputedRow(row)).length).toBeLessThan(100000);
+});
+
+test("percentage calculations use chosen base and rate separately for each period", async () => {
+  const result = await financialWorkbookService.preview(workbook([
+    row("base", manual(1000, -200)),
+    row("rate", manual(10, 5)),
+    row("charge", {
+      columnId: "amount", sourceType: "percentage",
+      percentageBase: { rowId: "base", columnId: "amount" },
+      percentageRate: { rowId: "rate", columnId: "amount" },
+    }),
+  ], "ANNEXURE"));
+  expect(value(result, "charge")).toBe(100);
+  expect(value(result, "charge", "prior")).toBe(-10);
+  await expect(financialWorkbookService.preview(workbook([
+    row("charge", { columnId: "amount", sourceType: "percentage", percentageBase: { rowId: "charge", columnId: "amount" } }),
+  ]))).rejects.toThrow("Choose earlier cells");
+});
+
+test("PPE percentage uses earlier columns on the same asset row", async () => {
+  const input = {
+    ...workbook([], "ANNEXURE"),
+    columns: ["cost", "rate", "charge"].map((columnId) => ({ columnId, label: columnId })),
+    rows: [{ rowId: "asset", label: "Asset", kind: "normal", cells: [
+      { ...manual(2000, 1000), columnId: "cost" },
+      { ...manual(12.5, 5), columnId: "rate" },
+      { columnId: "charge", sourceType: "percentage",
+        percentageBase: { rowId: "asset", columnId: "cost" },
+        percentageRate: { rowId: "asset", columnId: "rate" } },
+    ] }],
+  };
+  const result = await financialWorkbookService.preview(input);
+  expect(value(result, "asset", "current", "charge")).toBe(250);
+  expect(value(result, "asset", "prior", "charge")).toBe(50);
+  input.rows[0].cells[0].sourceType = "blank";
+  await expect(financialWorkbookService.preview(input)).rejects.toThrow("Choose cells with amounts");
+});
+
+test("next year is a separate period and overlapping comparisons are rejected", () => {
+  expect(nextYearPeriod(periods, "new")).toEqual({
+    periodId: "new", label: "Current period", start: "2027-07-01", end: "2028-06-30", isComparative: false,
+  });
+  expect(() => nextYearPeriod([periods[0], { ...periods[0], start: "2027-07-01", end: "2028-06-30" }], "new"))
+    .toThrow("overlaps");
+});
+
+test("next-year copy preserves original manual comparisons and does not change the saved worksheet", () => {
+  const original = { ...workbook([row("stock", manual(500, 300))], "NOTE"), _id: noteId, workbookNo: "13" };
+  const copy = prepareNextYear(original, "next");
+  expect(copy._id).toBeUndefined();
+  expect(copy.workbookNo).toBeUndefined();
+  expect(copy.periods.map((period) => period.periodId)).toEqual(["next", "current", "prior"]);
+  expect(copy.rows[0].cells[0].manualValues).toEqual([
+    { periodId: "current", amount: 500 }, { periodId: "prior", amount: 300 }, { periodId: "next", amount: 0 },
+  ]);
+  expect(original.rows[0].cells[0].manualValues).toHaveLength(2);
+  expect(original._id).toBe(noteId);
+});
+
 test("sales parent includes approved child and grandchild movements once per period", async () => {
   const result = await financialWorkbookService.preview(workbook([
     row("sales", { columnId: "amount", sourceType: "account", accountIds: [parent, child], basis: "movement" }),
@@ -71,6 +137,28 @@ test("sales parent includes approved child and grandchild movements once per per
   expect(root.values.current).toBe(200);
   expect(root.children[0].values.current).toBe(200);
   expect(root.children[0].children[0].values.current).toBe(50);
+});
+
+test("category filtering applies to account activity, descendants, adjustments and each period", async () => {
+  getBalancesForPeriod.mockImplementation(async (start, end, category) => new Map(
+    category === "Purchase"
+      ? [[child, { periodDr: 0, periodCr: start.getUTCFullYear() === 2026 ? 40 : 20 }],
+         [grandchild, { periodDr: 0, periodCr: 10 }]]
+      : [[child, { periodDr: 0, periodCr: 150, closing: -150 }]],
+  ));
+  const purchase = { columnId: "amount", sourceType: "account", accountIds: [parent, child], basis: "movement", transactionCategory: "Purchase" };
+  const result = await financialWorkbookService.preview(workbook([
+    row("purchase", purchase),
+    row("adjusted", { ...manual(100, 100), adjustments: [
+      { sourceType: "account", operation: "less", accountIds: [parent], basis: "movement", transactionCategory: "Purchase" },
+    ] }),
+  ], "NOTE"));
+  expect(value(result, "purchase")).toBe(50);
+  expect(value(result, "purchase", "prior")).toBe(30);
+  expect(value(result, "adjusted")).toBe(50);
+  expect(result.rows[0].accountBreakdown.amount[0].values.current).toBe(50);
+  expect(getBalancesForPeriod).toHaveBeenCalledWith(expect.any(Date), expect.any(Date), "Purchase");
+  await expect(financialWorkbookService.preview(workbook([row("wrong", { ...purchase, basis: "closing" })]))).rejects.toThrow("period activity");
 });
 
 test("closing calculation supports additions and deductions, including explicit signs for unmarked lines", async () => {

@@ -1,6 +1,6 @@
 // src/seeds/chart-of-accounts.seed.ts
 
-import mongoose from "mongoose";
+import mongoose, { Types } from "mongoose";
 import { Account } from "../models/account.model";
 
 type AccountType =
@@ -28,6 +28,22 @@ type SeedAccount = {
   systemKey: string;
   plGroup?: PLGroup;
   description?: string;
+
+  // NEW COA PROPERTIES (Phase 1)
+  controlAccount?: Types.ObjectId;
+  cashFlowClassification?: "Operating" | "Investing" | "Financing";
+  financialStatementLine?:
+    | "Assets"
+    | "Liabilities"
+    | "Equity"
+    | "Income"
+    | "Expenses"
+    | "OtherIncome"
+    | "OtherExpenses";
+  bdCurrency?: "BDT" | "USD" | "EUR" | "GBP" | "Other";
+  isBlocking?: boolean;
+  effectiveFrom?: Date;
+  openingBalanceHandling?: "Keep" | "Reset" | "Prorate";
 };
 
 const accounts: SeedAccount[] = [

@@ -7,6 +7,7 @@ import seedPermissions from "./scripts/seedPermissions";
 import chartOfAccountsSeed from "./scripts/chart-of-accounts.seed";
 import seedGeography from "./scripts/geography.seed";
 import { seedUsers } from "./scripts/users.seed";
+import { categorizeVouchers } from "./migrations/1698967500_categorize_vouchers";
 
 const port = config.port || 5001;
 
@@ -15,12 +16,16 @@ async function bootstrap() {
     await mongoose.connect(config.mongoUri);
     logger.info("Connected to MongoDB");
 
-     // RBAC must be seeded in this order.
+    // RBAC must be seeded in this order.
     // await seedPermissions();
     // await seedRoles();
     // await chartOfAccountsSeed();
     // await seedGeography();
     // await seedUsers();
+
+    // Correct identifiable goods-receipt inventory vouchers without guessing
+    // categories for unrelated vouchers.
+    await categorizeVouchers();
 
     const server = app.listen(port, () => {
       logger.info(`Server listening on port ${port}`);

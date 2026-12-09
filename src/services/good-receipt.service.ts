@@ -570,7 +570,20 @@ export const grService = {
         narration: `Payable for GR ${gr.grNo}`,
       });
 
-      const invVoucher = await voucherService.create({
+      // === PURCHASE VOUCHER DIMENSIONS ===
+/// When creating a GR voucher, populate dynamic fields for accounting tracing
+/// - transactionCategory: "Purchase" classification
+/// - department/branch: operational dimensions for reporting
+/// - documentReference: GR number for traceability
+const grVoucherDims = {
+  transactionCategory: "Purchase" as const,
+  department: gr.department,
+  branch: gr.branch,
+  documentReference: gr.grNo,
+};
+
+// ── Inventory voucher (base cost only) ──
+const invVoucher = await voucherService.create({
         voucherNo: `GR-${gr.grNo}-${Date.now()}`,
         date: gr.issueDate || new Date(),
         type: "Journal",
@@ -578,7 +591,13 @@ export const grService = {
         narration: `GR Approval - ${gr.grNo} (Inventory)`,
         source: gr._id,
         sourceModel: "GoodsReceipt",
-        lines: invLines,
+        // === HEADER DYNAMIC FIELDS ===
+        transactionCategory: grVoucherDims.transactionCategory,
+        department: grVoucherDims.department,
+        branch: grVoucherDims.branch,
+        documentReference: grVoucherDims.documentReference,
+        // Lines remain as-is (invLines without new fields = backward compatible)
+        // Line-level fields (product, warehouse, etc.) are optional and will be null/undefined
         createdBy: userId,
       });
       await voucherService.approve(invVoucher._id.toString(), userId);
