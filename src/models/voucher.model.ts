@@ -100,6 +100,16 @@ documentReference: {
       ref: "PaymentMode",
     },
 
+    journalVoucherTypeId: {
+      type: Types.ObjectId,
+      ref: "JournalVoucherType",
+    },
+
+    workOrderId: {
+      type: Types.ObjectId,
+      ref: "WorkOrder",
+    },
+
     // Optional — link to dealer explicitly
     dealerId: {
       type: Types.ObjectId,

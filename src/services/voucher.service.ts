@@ -6,6 +6,8 @@ import { FilterQuery } from "mongoose";
 import { Types } from "mongoose";
 import { salesInvoiceService } from "./sales-invoice.service";
 import salesInvoiceModel from "../models/sales-invoice.model";
+import { JournalVoucherType } from "../models/journal-voucher-type.model";
+import WorkOrder from "../models/workorder.model";
 
 /* ===========================
    Helpers
@@ -15,6 +17,23 @@ function validateBalanced(lines: any[]) {
   const cr = lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
   if (Math.abs(dr - cr) > 0.005) {
     throw new Error("Voucher is not balanced");
+  }
+}
+
+async function validateJournalType(type: string, journalVoucherTypeId: any) {
+  if (journalVoucherTypeId &&
+      (type !== "Journal" || !Types.ObjectId.isValid(journalVoucherTypeId) ||
+       !await JournalVoucherType.exists({ _id: journalVoucherTypeId, isActive: true }))) {
+    throw new Error("Choose an active journal type for a journal voucher");
+  }
+}
+
+async function validateWorkOrder(type: string, sourceModel: string, source: any, workOrderId: any) {
+  if (workOrderId &&
+      (!["BankPayment", "CashPayment"].includes(type) || sourceModel !== "Supplier" ||
+       !Types.ObjectId.isValid(source) || !Types.ObjectId.isValid(workOrderId) ||
+       !await WorkOrder.exists({ _id: workOrderId, supplier: source, deletedAt: null }))) {
+    throw new Error("Choose a work order belonging to the selected supplier");
   }
 }
 
@@ -51,6 +70,8 @@ const DEFAULT_POPULATE = [
   { path: "submittedBy", select: "name email" },
   { path: "source", select: "name code" },
   { path: "mode" },
+  { path: "journalVoucherTypeId", select: "name" },
+  { path: "workOrderId", select: "workOrderNo supplier" },
   { path: "invoiceId" },
   { path: "bankVaId", populate: { path: "accountId", select: "name code" } },
 ];
@@ -113,6 +134,8 @@ export const voucherService = {
   async create(payload: any) {
     const lines = payload.lines || [];
     validateBalanced(lines);
+    await validateJournalType(payload.type, payload.journalVoucherTypeId);
+    await validateWorkOrder(payload.type, payload.sourceModel, payload.source, payload.workOrderId);
 
     // Determine voucher type for dimension rules
     const voucherType = payload.type || "Journal";
@@ -178,6 +201,8 @@ export const voucherService = {
             }
           : {}),
         ...(payload.mode ? { mode: payload.mode } : {}),
+        ...(payload.journalVoucherTypeId ? { journalVoucherTypeId: payload.journalVoucherTypeId } : {}),
+        ...(payload.workOrderId ? { workOrderId: payload.workOrderId } : {}),
         ...(payload.invoiceId ? { invoiceId: payload.invoiceId } : {}),
         ...(payload.bankVaId ? { bankVaId: payload.bankVaId } : {}),
       };
@@ -225,6 +250,18 @@ export const voucherService = {
         throw new Error("Approved vouchers cannot be modified");
       }
 
+      if (payload.type !== undefined || payload.journalVoucherTypeId !== undefined) {
+        await validateJournalType(payload.type ?? voucher.type, payload.journalVoucherTypeId === undefined ? voucher.journalVoucherTypeId : payload.journalVoucherTypeId);
+      }
+      if (payload.type !== undefined || payload.source !== undefined || payload.sourceModel !== undefined || payload.workOrderId !== undefined) {
+        await validateWorkOrder(
+          payload.type ?? voucher.type,
+          payload.sourceModel ?? voucher.sourceModel,
+          payload.source ?? voucher.source,
+          payload.workOrderId === undefined ? voucher.workOrderId : payload.workOrderId,
+        );
+      }
+
       voucher.date = payload.date ?? voucher.date;
       voucher.type = payload.type ?? voucher.type;
       voucher.reference = payload.reference ?? voucher.reference;
@@ -238,6 +275,8 @@ export const voucherService = {
         voucher.sourceModel = payload.sourceModel;
       }
       if (payload.mode !== undefined) voucher.mode = payload.mode;
+      if (payload.journalVoucherTypeId !== undefined) voucher.journalVoucherTypeId = payload.journalVoucherTypeId;
+      if (payload.workOrderId !== undefined) voucher.workOrderId = payload.workOrderId;
       if (payload.invoiceId !== undefined)
         voucher.invoiceId = payload.invoiceId;
       if (payload.bankVaId !== undefined) voucher.bankVaId = payload.bankVaId;
